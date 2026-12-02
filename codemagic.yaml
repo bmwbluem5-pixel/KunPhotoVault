@@ -15,14 +15,17 @@ workflows:
     scripts:
       - name: Build iOS app
         script: |
-          xcodebuild -scheme KunPhotoVault \
+          xcodebuild -project KunPhotoVault.xcodeproj \
+            -scheme KunPhotoVault \
             -destination 'generic/platform=iOS' \
             -configuration Release \
+            -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             build
     artifacts:
-      - build/ios/ipa/*.ipa
-      - $HOME/Library/Developer/Xcode/DerivedData/**/Build/**/*.app
-    publishing:
-      app_store_connect:
-        submit_to_testflight: false
+      - build/DerivedData/Build/Products/Release-iphoneos/*.app
+    # publishing:
+    #   app_store_connect:
+    #     submit_to_testflight: false
