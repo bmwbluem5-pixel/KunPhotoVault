@@ -10,12 +10,14 @@
 		AA0000010000000000000001 /* KunPhotoVaultApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000001 /* KunPhotoVaultApp.swift */; };
 		AA0000020000000000000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000002 /* ContentView.swift */; };
 		AA0000030000000000000003 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000040000000000000004 /* Assets.xcassets */; };
+		AA0000040000000000000004 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BB0000050000000000000005 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		BB0000010000000000000001 /* KunPhotoVaultApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KunPhotoVaultApp.swift; sourceTree = "<group>"; };
 		BB0000020000000000000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		BB0000040000000000000004 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BB0000050000000000000005 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BB0000030000000000000003 /* KunPhotoVault.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KunPhotoVault.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -36,6 +38,7 @@
 				BB0000010000000000000001 /* KunPhotoVaultApp.swift */,
 				BB0000020000000000000002 /* ContentView.swift */,
 				BB0000040000000000000004 /* Assets.xcassets */,
+				BB0000050000000000000005 /* PrivacyInfo.xcprivacy */,
 				DD0000020000000000000002 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -107,6 +110,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000030000000000000003 /* Assets.xcassets in Resources */,
+				AA0000040000000000000004 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
