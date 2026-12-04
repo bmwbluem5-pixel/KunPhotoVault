@@ -7,10 +7,8 @@ workflows:
       app_store_connect: codemagic_asc
     environment:
       xcode: latest
-      ios_signing:
-        distribution_type: app_store
-        bundle_identifier: com.kunhua.KunPhotoVault
       vars:
+        BUNDLE_ID: com.kunhua.KunPhotoVault
         APP_STORE_APPLE_ID: 6842740520
         XCODE_PROJECT: KunPhotoVault.xcodeproj
         XCODE_SCHEME: KunPhotoVault
@@ -22,13 +20,19 @@ workflows:
           include: true
           source: true
     scripts:
-      - name: Set up provisioning profiles on Xcode project
+      - name: Initialize keychain and create/fetch App Store signing files
         script: |
+          set -e
+          keychain initialize
+          openssl genrsa -out /tmp/ios_dist_cert.key 2048
+          app-store-connect fetch-signing-files "$BUNDLE_ID" \
+            --type IOS_APP_STORE \
+            --create \
+            --certificate-key=@file:/tmp/ios_dist_cert.key
+          keychain add-certificates
           xcode-project use-profiles
       - name: Increment build number from latest TestFlight build
         script: |
-          # GENERATE_INFOPLIST_FILE = YES (no Info.plist) -> agvtool cannot be used,
-          # so write CURRENT_PROJECT_VERSION straight into project.pbxproj.
           LATEST_BUILD_NUMBER=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" 2>/dev/null | tail -n 1 || echo 0)
           case "$LATEST_BUILD_NUMBER" in
             ''|*[!0-9]*) LATEST_BUILD_NUMBER=0 ;;
