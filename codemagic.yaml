@@ -70,3 +70,91 @@ workflows:
         # Never submit to App Store review.
         submit_to_testflight: false
         submit_to_app_store: false
+
+  # ---------------------------------------------------------------------------
+  # Screenshot-only workflow. Builds for the iOS Simulator WITHOUT signing,
+  # seeds royalty-free sample photos (picsum.photos / Unsplash licence) into
+  # the app sandbox, and captures one 13" iPad home-screen screenshot.
+  # No App Store Connect integration, no signing, no publishing, no uploads.
+  # Start manually only; it has no triggering section.
+  # ---------------------------------------------------------------------------
+  ipad-screenshot:
+    name: iPad 13-inch screenshot (simulator only, no upload)
+    max_build_duration: 45
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        BUNDLE_ID: com.kunhua.KunPhotoVault
+        XCODE_PROJECT: KunPhotoVault.xcodeproj
+        XCODE_SCHEME: KunPhotoVault
+        SAMPLE_ROOT_IDS: "10 13 15 16 17 28 29 46 49 54 57 58 63 75 77 102 106 110 112 128"
+        SAMPLE_FOLDER_IDS: "142 152 162 164 165 167 174 184"
+    scripts:
+      - name: Create iPad Pro 13-inch simulator
+        script: |
+          set -e
+          xcodebuild -version
+          xcrun simctl list devicetypes | grep -i "iPad Pro 13" || true
+          DT=$(xcrun simctl list devicetypes | grep -i "iPad Pro 13-inch" | tail -n 1 | grep -oE 'com\.apple\.CoreSimulator\.SimDeviceType\.[^)]+')
+          RT=$(xcrun simctl list runtimes | grep -E '^iOS' | grep -v unavailable | tail -n 1 | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.[A-Za-z0-9.-]+')
+          echo "Device type: $DT  Runtime: $RT"
+          UDID=$(xcrun simctl create "KPV-iPad13" "$DT" "$RT")
+          echo "SIM_UDID=$UDID" >> $CM_ENV
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl ui "$UDID" appearance light || true
+      - name: Build app for simulator (no signing)
+        script: |
+          set -e
+          xcodebuild \
+            -project "$CM_BUILD_DIR/$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath "$CM_BUILD_DIR/build/sim" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tail -n 40
+          APP=$(find "$CM_BUILD_DIR/build/sim/Build/Products" -maxdepth 2 -name "*.app" | head -n 1)
+          echo "Built: $APP"
+          echo "SIM_APP=$APP" >> $CM_ENV
+      - name: Install, seed sample photos, capture screenshot
+        script: |
+          set -e
+          xcrun simctl install "$SIM_UDID" "$SIM_APP"
+          # First launch creates Documents/VaultPhotos, then stop the app
+          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -AppleLanguages "(zh-Hant)" -AppleLocale zh_TW
+          sleep 5
+          xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" || true
+          DATA=$(xcrun simctl get_app_container "$SIM_UDID" "$BUNDLE_ID" data)
+          ROOT="$DATA/Documents/VaultPhotos"
+          mkdir -p "$ROOT"
+          mkdir -p /tmp/samples
+          fetch() { curl -sfL --retry 4 --retry-delay 2 "https://picsum.photos/id/$1/1200/1200.jpg" -o "/tmp/samples/$1.jpg"; }
+          for id in $SAMPLE_ROOT_IDS $SAMPLE_FOLDER_IDS; do fetch "$id"; done
+          ls -la /tmp/samples
+          # Four folders like the iPhone set, two sample photos each
+          set -- $SAMPLE_FOLDER_IDS
+          for name in 工作 合作 場地 鬆餅; do
+            mkdir -p "$ROOT/$name"
+            cp "/tmp/samples/$1.jpg" "$ROOT/$name/sample_$1.jpg"; shift
+            cp "/tmp/samples/$1.jpg" "$ROOT/$name/sample_$1.jpg"; shift
+          done
+          # Root photos: newest first in the app, so copy in reverse order
+          for id in $(echo $SAMPLE_ROOT_IDS | tr ' ' '\n' | tail -r); do
+            cp "/tmp/samples/$id.jpg" "$ROOT/sample_$id.jpg"
+            sleep 1
+          done
+          find "$ROOT" | head -n 60
+          xcrun simctl status_bar "$SIM_UDID" override --time "9:41" --batteryState charged --batteryLevel 100 --wifiMode active --wifiBars 3 || true
+          xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -AppleLanguages "(zh-Hant)" -AppleLocale zh_TW
+          sleep 12
+          mkdir -p "$CM_BUILD_DIR/screenshots"
+          xcrun simctl io "$SIM_UDID" screenshot --type=png "$CM_BUILD_DIR/screenshots/ipad13_01_home.png"
+          sips -g pixelWidth -g pixelHeight -g hasAlpha "$CM_BUILD_DIR/screenshots/ipad13_01_home.png"
+          # Also keep an alpha-free JPEG copy
+          sips -s format jpeg -s formatOptions 95 "$CM_BUILD_DIR/screenshots/ipad13_01_home.png" --out "$CM_BUILD_DIR/screenshots/ipad13_01_home.jpg"
+    artifacts:
+      - screenshots/*.png
+      - screenshots/*.jpg
