@@ -1,23 +1,50 @@
 import SwiftUI
 import PhotosUI
 import UIKit
+import ImageIO
 
-struct SavedPhoto: Identifiable, Hashable {
-    let id: URL
-    var url: URL { id }
+/// 使用者看得到的 App 名稱（內部 Bundle ID／Target／資料夾路徑維持 KunPhotoVault，不可更動）
+let appDisplayName = "相片保險庫"
+
+// MARK: - 保險庫檔案系統層（資料夾 = 實體子目錄，無額外中繼資料檔）
+//
+// 向後相容說明：
+// Build 1 把所有照片（UUID.jpg）直接存在 Documents/VaultPhotos/ 底下。
+// 新版把 Documents/VaultPhotos/ 當作「根資料夾」，子資料夾就是其中的實體子目錄。
+// 因此舊照片會原封不動出現在根目錄，不需要任何資料遷移，也沒有可能解碼失敗的 JSON／plist。
+
+enum VaultError: LocalizedError {
+    case invalidName
+    case alreadyExists(String)
+    case invalidDestination
+    case cyclicMove
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidName:
+            return "資料夾名稱不可為空白，也不能只包含「.」。"
+        case .alreadyExists(let name):
+            return "此位置已有名為「\(name)」的項目，請換一個名稱。"
+        case .invalidDestination:
+            return "找不到目的地資料夾。"
+        case .cyclicMove:
+            return "無法把資料夾移到它自己或它的子資料夾裡面。"
+        }
+    }
 }
 
-struct ContentView: View {
-    @State private var savedPhotos: [SavedPhoto] = []
-    @State private var selectedItems: [PhotosPickerItem] = []
-    @State private var fullScreenPhoto: SavedPhoto?
-    @State private var isImporting = false
+struct VaultFolderNode: Identifiable {
+    let url: URL
+    let depth: Int
+    var id: URL { url }
+    var name: String { url.lastPathComponent }
+}
 
-    private let columns = [
-        GridItem(.adaptive(minimum: 100), spacing: 4)
-    ]
+enum VaultStore {
+    static let photoExtensions: Set<String> = ["jpg", "jpeg"]
 
-    private var vaultDirectoryURL: URL {
+    /// 根資料夾：Documents/VaultPhotos（與 Build 1 相同路徑）
+    static var rootURL: URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let folder = documents.appendingPathComponent("VaultPhotos", isDirectory: true)
         if !FileManager.default.fileExists(atPath: folder.path) {
@@ -26,65 +53,270 @@ struct ContentView: View {
         return folder
     }
 
+    // MARK: 路徑工具
+
+    private static func components(_ url: URL) -> [String] {
+        url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+    }
+
+    static func isSamePath(_ a: URL, _ b: URL) -> Bool {
+        components(a) == components(b)
+    }
+
+    /// candidate 是否等於 ancestor 或位於 ancestor 底下（用來避免資料夾循環移動）
+    static func isSameOrDescendant(_ candidate: URL, of ancestor: URL) -> Bool {
+        let a = components(ancestor)
+        let c = components(candidate)
+        return c.count >= a.count && Array(c.prefix(a.count)) == a
+    }
+
+    static func isDirectory(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// 顯示用路徑，例如「相片保險庫 / 旅遊 / 2026」
+    static func displayPath(of folder: URL) -> String {
+        let root = components(rootURL)
+        let c = components(folder)
+        guard c.count >= root.count, Array(c.prefix(root.count)) == root else {
+            return folder.lastPathComponent
+        }
+        return ([appDisplayName] + c.dropFirst(root.count)).joined(separator: " / ")
+    }
+
+    // MARK: 列表
+
+    static func list(in directory: URL) -> (folders: [URL], photos: [URL]) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.creationDateKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return ([], [])
+        }
+
+        var folders: [URL] = []
+        var photos: [(url: URL, date: Date)] = []
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: [.creationDateKey, .isDirectoryKey])
+            if values?.isDirectory == true {
+                folders.append(url)
+            } else if photoExtensions.contains(url.pathExtension.lowercased()) {
+                photos.append((url, values?.creationDate ?? .distantPast))
+            }
+        }
+        folders.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        photos.sort { $0.date > $1.date }
+        return (folders, photos.map { $0.url })
+    }
+
+    /// 遞迴列出 directory 底下所有資料夾（含縮排深度），用於「移動到…」選單
+    static func folderTree(under directory: URL, depth: Int = 1) -> [VaultFolderNode] {
+        var result: [VaultFolderNode] = []
+        for folder in list(in: directory).folders {
+            result.append(VaultFolderNode(url: folder, depth: depth))
+            result.append(contentsOf: folderTree(under: folder, depth: depth + 1))
+        }
+        return result
+    }
+
+    /// 遞迴統計資料夾內容（照片數、子資料夾數）
+    static func countContents(of folder: URL) -> (photos: Int, folders: Int) {
+        let entries = list(in: folder)
+        var photos = entries.photos.count
+        var folders = entries.folders.count
+        for sub in entries.folders {
+            let inner = countContents(of: sub)
+            photos += inner.photos
+            folders += inner.folders
+        }
+        return (photos, folders)
+    }
+
+    // MARK: 名稱處理
+
+    static func sanitizedFolderName(_ raw: String) throws -> String {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        name = name.replacingOccurrences(of: "/", with: "-")
+        name = name.replacingOccurrences(of: ":", with: "-")
+        name = name.replacingOccurrences(of: "\0", with: "")
+        if name.count > 100 { name = String(name.prefix(100)) }
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 以「.」開頭會被視為隱藏項目而在列表中消失，因此一律不允許
+        if name.isEmpty || name.hasPrefix(".") { throw VaultError.invalidName }
+        return name
+    }
+
+    /// 目的地已有同名項目時，自動加上「 2」「 3」…
+    static func uniqueURL(for fileName: String, in directory: URL) -> URL {
+        let fm = FileManager.default
+        var candidate = directory.appendingPathComponent(fileName)
+        guard fm.fileExists(atPath: candidate.path) else { return candidate }
+        let ext = (fileName as NSString).pathExtension
+        let base = (fileName as NSString).deletingPathExtension
+        var index = 2
+        repeat {
+            let newName = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
+            candidate = directory.appendingPathComponent(newName)
+            index += 1
+        } while fm.fileExists(atPath: candidate.path)
+        return candidate
+    }
+
+    // MARK: 資料夾操作
+
+    @discardableResult
+    static func createFolder(named rawName: String, in parent: URL) throws -> URL {
+        let name = try sanitizedFolderName(rawName)
+        let target = parent.appendingPathComponent(name, isDirectory: true)
+        if FileManager.default.fileExists(atPath: target.path) {
+            throw VaultError.alreadyExists(name)
+        }
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        return target
+    }
+
+    @discardableResult
+    static func renameFolder(_ folder: URL, to rawName: String) throws -> URL {
+        let name = try sanitizedFolderName(rawName)
+        let target = folder.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true)
+        let onlyCaseChanged = name.compare(folder.lastPathComponent, options: .caseInsensitive) == .orderedSame
+        if name == folder.lastPathComponent { return folder }
+        if !onlyCaseChanged && FileManager.default.fileExists(atPath: target.path) {
+            throw VaultError.alreadyExists(name)
+        }
+        try FileManager.default.moveItem(at: folder, to: target)
+        return target
+    }
+
+    /// 把照片或資料夾移到 destination 資料夾。資料夾不可移入自己或自己的子孫。
+    @discardableResult
+    static func move(_ item: URL, into destination: URL) throws -> URL {
+        guard isDirectory(destination) else { throw VaultError.invalidDestination }
+        if isDirectory(item), isSameOrDescendant(destination, of: item) {
+            throw VaultError.cyclicMove
+        }
+        if isSamePath(item.deletingLastPathComponent(), destination) { return item }
+        let target = uniqueURL(for: item.lastPathComponent, in: destination)
+        try FileManager.default.moveItem(at: item, to: target)
+        return target
+    }
+
+    /// 刪除資料夾與其下所有照片、子資料夾
+    static func deleteFolderWithContents(_ folder: URL) throws {
+        try FileManager.default.removeItem(at: folder)
+    }
+
+    /// 只刪除資料夾本身，裡面的照片與子資料夾移到上一層（同名自動改名，不會覆蓋）
+    static func dissolveFolder(_ folder: URL) throws {
+        let parent = folder.deletingLastPathComponent()
+        let fm = FileManager.default
+        let children = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [])
+        for child in children {
+            let target = uniqueURL(for: child.lastPathComponent, in: parent)
+            try fm.moveItem(at: child, to: target)
+        }
+        try fm.removeItem(at: folder)
+    }
+
+    // MARK: 匯入與縮圖
+
+    /// 將原始影像資料轉成 JPEG 存入指定資料夾。autoreleasepool 讓大量匯入時每張圖的暫存記憶體即時釋放。
+    static func saveJPEG(from rawData: Data, into directory: URL) -> Bool {
+        autoreleasepool {
+            guard let image = UIImage(data: rawData),
+                  let jpegData = image.jpegData(compressionQuality: 0.9) else {
+                return false
+            }
+            let fileURL = directory.appendingPathComponent("\(UUID().uuidString).jpg")
+            do {
+                try jpegData.write(to: fileURL, options: [.atomic])
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    private static let thumbnailCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 400
+        return cache
+    }()
+
+    /// 以 ImageIO 直接解出縮圖，避免格狀列表把每張原圖整張載入記憶體
+    static func thumbnail(for url: URL, maxPixel: CGFloat = 320) -> UIImage? {
+        let key = url.path as NSString
+        if let cached = thumbnailCache.object(forKey: key) { return cached }
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let image = UIImage(cgImage: cgImage)
+        thumbnailCache.setObject(image, forKey: key)
+        return image
+    }
+}
+
+// MARK: - 根畫面
+
+struct ContentView: View {
     var body: some View {
-        NavigationView {
-            Group {
-                if savedPhotos.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 48))
-                            .foregroundColor(.secondary)
-                        Text("尚未儲存任何照片")
-                            .font(.headline)
-                        Text("點擊右上角「＋」從相簿複製照片到保險庫，原圖刪除也不受影響。")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 32)
-                    }
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: columns, spacing: 4) {
-                            ForEach(savedPhotos) { photo in
-                                Button {
-                                    fullScreenPhoto = photo
-                                } label: {
-                                    if let uiImage = UIImage(contentsOfFile: photo.url.path) {
-                                        Image(uiImage: uiImage)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(minWidth: 100, minHeight: 100)
-                                            .aspectRatio(1, contentMode: .fill)
-                                            .clipped()
-                                    } else {
-                                        Color.gray.opacity(0.2)
-                                            .aspectRatio(1, contentMode: .fill)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(4)
-                    }
-                }
-            }
-            .navigationTitle("KunPhotoVault")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    PhotosPicker(
-                        selection: $selectedItems,
-                        maxSelectionCount: 10,
-                        matching: .images
-                    ) {
-                        if isImporting {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "plus")
-                        }
-                    }
-                    .disabled(isImporting)
-                }
-            }
+        NavigationStack {
+            VaultFolderView(folderURL: VaultStore.rootURL, isRoot: true)
+        }
+    }
+}
+
+// MARK: - 資料夾畫面（根目錄與所有子資料夾共用，可無限層遞迴）
+
+struct VaultFolderView: View {
+    let folderURL: URL
+    let isRoot: Bool
+
+    @State private var folders: [URL] = []
+    @State private var photos: [URL] = []
+
+    @State private var selectedItems: [PhotosPickerItem] = []
+    @State private var isImporting = false
+    @State private var importProgress = 0
+    @State private var importTotal = 0
+
+    @State private var fullScreenPhoto: PhotoRef?
+
+    @State private var isSelecting = false
+    @State private var selection: Set<URL> = []
+
+    @State private var showNewFolder = false
+    @State private var newFolderName = ""
+    @State private var renameTarget: URL?
+    @State private var renameText = ""
+    @State private var deleteTarget: URL?
+    @State private var showMoveSheet = false
+    @State private var moveItems: [URL] = []
+    @State private var message: String?
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 100), spacing: 4)
+    ]
+
+    private var title: String {
+        isRoot ? appDisplayName : folderURL.lastPathComponent
+    }
+
+    var body: some View {
+        content
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
+            .toolbar { toolbarContent }
+            .toolbar(isSelecting ? .visible : .hidden, for: .bottomBar)
             .onChange(of: selectedItems) { newItems in
                 guard !newItems.isEmpty else { return }
                 Task {
@@ -96,60 +328,454 @@ struct ContentView: View {
                     fullScreenPhoto = nil
                 }
             }
-            .onAppear {
-                loadSavedPhotos()
+            .sheet(isPresented: $showMoveSheet) {
+                MoveDestinationView(items: moveItems) { destination in
+                    performMove(moveItems, to: destination)
+                }
             }
-        }
-        .navigationViewStyle(.stack)
+            .alert("新增資料夾", isPresented: $showNewFolder) {
+                TextField("資料夾名稱", text: $newFolderName)
+                Button("建立") { createFolder() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("將建立在「\(VaultStore.displayPath(of: folderURL))」裡面")
+            }
+            .alert("重新命名資料夾", isPresented: renameBinding) {
+                TextField("資料夾名稱", text: $renameText)
+                Button("儲存") { renameFolder() }
+                Button("取消", role: .cancel) { renameTarget = nil }
+            }
+            .confirmationDialog(
+                deleteDialogTitle,
+                isPresented: deleteBinding,
+                titleVisibility: .visible
+            ) {
+                Button("刪除資料夾與其中所有內容", role: .destructive) { deleteSelectedFolder(keepContents: false) }
+                Button("只刪除資料夾，內容移到上一層") { deleteSelectedFolder(keepContents: true) }
+                Button("取消", role: .cancel) { deleteTarget = nil }
+            } message: {
+                Text(deleteDialogMessage)
+            }
+            .alert("提示", isPresented: messageBinding) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(message ?? "")
+            }
+            .onAppear { reload() }
     }
 
-    private func loadSavedPhotos() {
-        let fm = FileManager.default
-        let folder = vaultDirectoryURL
-        guard let urls = try? fm.contentsOfDirectory(
-            at: folder,
-            includingPropertiesForKeys: [.creationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            savedPhotos = []
-            return
-        }
+    // MARK: 畫面內容
 
-        let jpegURLs = urls.filter { url in
-            let ext = url.pathExtension.lowercased()
-            return ext == "jpg" || ext == "jpeg"
+    @ViewBuilder
+    private var content: some View {
+        if folders.isEmpty && photos.isEmpty {
+            emptyState
+        } else {
+            ScrollView {
+                if isImporting {
+                    Text("匯入中 \(importProgress) / \(importTotal)…")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .padding(.top, 8)
+                }
+                LazyVGrid(columns: columns, spacing: 4) {
+                    ForEach(folders, id: \.self) { folder in
+                        folderCell(folder)
+                    }
+                    ForEach(photos, id: \.self) { photo in
+                        photoCell(photo)
+                    }
+                }
+                .padding(4)
+            }
         }
+    }
 
-        let sorted = jpegURLs.sorted { lhs, rhs in
-            let lDate = (try? lhs.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            let rDate = (try? rhs.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            return lDate > rDate
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 48))
+                .foregroundColor(.secondary)
+            Text(isRoot ? "尚未儲存任何照片" : "這個資料夾是空的")
+                .font(.headline)
+            Text("點擊右上角「＋」從相簿複製照片到保險庫（可一次選取任意數量），也可以從「⋯」選單新增資料夾來分類。原圖刪除也不受影響。")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
         }
+    }
 
-        savedPhotos = sorted.map { SavedPhoto(id: $0) }
+    @ViewBuilder
+    private func folderCell(_ folder: URL) -> some View {
+        if isSelecting {
+            Button {
+                toggleSelection(folder)
+            } label: {
+                FolderTile(name: folder.lastPathComponent)
+                    .overlay(alignment: .topTrailing) { SelectionBadge(isSelected: selection.contains(folder)) }
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink {
+                VaultFolderView(folderURL: folder, isRoot: false)
+            } label: {
+                FolderTile(name: folder.lastPathComponent)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    renameText = folder.lastPathComponent
+                    renameTarget = folder
+                } label: {
+                    Label("重新命名", systemImage: "pencil")
+                }
+                Button {
+                    moveItems = [folder]
+                    showMoveSheet = true
+                } label: {
+                    Label("移動到…", systemImage: "folder")
+                }
+                Button(role: .destructive) {
+                    deleteTarget = folder
+                } label: {
+                    Label("刪除", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func photoCell(_ photo: URL) -> some View {
+        Button {
+            if isSelecting {
+                toggleSelection(photo)
+            } else {
+                fullScreenPhoto = PhotoRef(url: photo)
+            }
+        } label: {
+            ThumbnailView(url: photo)
+                .overlay(alignment: .topTrailing) {
+                    if isSelecting {
+                        SelectionBadge(isSelected: selection.contains(photo))
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if !isSelecting {
+                Button {
+                    moveItems = [photo]
+                    showMoveSheet = true
+                } label: {
+                    Label("移動到…", systemImage: "folder")
+                }
+            }
+        }
+    }
+
+    // MARK: 工具列
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+            if isSelecting {
+                Button("完成") { exitSelection() }
+            } else {
+                PhotosPicker(
+                    selection: $selectedItems,
+                    maxSelectionCount: nil, // nil = 不限張數（Build 1 為 10 張）
+                    matching: .images
+                ) {
+                    if isImporting {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "plus")
+                    }
+                }
+                .disabled(isImporting)
+
+                Menu {
+                    Button {
+                        newFolderName = ""
+                        showNewFolder = true
+                    } label: {
+                        Label("新增資料夾", systemImage: "folder.badge.plus")
+                    }
+                    Button {
+                        isSelecting = true
+                        selection = []
+                    } label: {
+                        Label("選取項目", systemImage: "checkmark.circle")
+                    }
+                    .disabled(folders.isEmpty && photos.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        ToolbarItemGroup(placement: .bottomBar) {
+            if isSelecting {
+                Button("移動到… (\(selection.count))") {
+                    moveItems = Array(selection)
+                    showMoveSheet = true
+                }
+                .disabled(selection.isEmpty)
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: Binding 輔助
+
+    private var renameBinding: Binding<Bool> {
+        Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })
+    }
+
+    private var deleteBinding: Binding<Bool> {
+        Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } })
+    }
+
+    private var messageBinding: Binding<Bool> {
+        Binding(get: { message != nil }, set: { if !$0 { message = nil } })
+    }
+
+    private var deleteDialogTitle: String {
+        "刪除資料夾「\(deleteTarget?.lastPathComponent ?? "")」？"
+    }
+
+    private var deleteDialogMessage: String {
+        guard let target = deleteTarget else { return "" }
+        let counts = VaultStore.countContents(of: target)
+        if counts.photos == 0 && counts.folders == 0 { return "這個資料夾是空的。" }
+        return "裡面共有 \(counts.photos) 張照片、\(counts.folders) 個子資料夾。刪除內容後無法復原。"
+    }
+
+    // MARK: 動作
+
+    private func reload() {
+        let entries = VaultStore.list(in: folderURL)
+        folders = entries.folders
+        photos = entries.photos
+        selection = selection.intersection(Set(entries.folders + entries.photos))
+    }
+
+    private func toggleSelection(_ url: URL) {
+        if selection.contains(url) {
+            selection.remove(url)
+        } else {
+            selection.insert(url)
+        }
+    }
+
+    private func exitSelection() {
+        isSelecting = false
+        selection = []
+    }
+
+    private func createFolder() {
+        do {
+            try VaultStore.createFolder(named: newFolderName, in: folderURL)
+        } catch {
+            message = error.localizedDescription
+        }
+        newFolderName = ""
+        reload()
+    }
+
+    private func renameFolder() {
+        guard let target = renameTarget else { return }
+        renameTarget = nil
+        do {
+            try VaultStore.renameFolder(target, to: renameText)
+        } catch {
+            message = error.localizedDescription
+        }
+        reload()
+    }
+
+    private func deleteSelectedFolder(keepContents: Bool) {
+        guard let target = deleteTarget else { return }
+        deleteTarget = nil
+        do {
+            if keepContents {
+                try VaultStore.dissolveFolder(target)
+            } else {
+                try VaultStore.deleteFolderWithContents(target)
+            }
+        } catch {
+            message = error.localizedDescription
+        }
+        reload()
+    }
+
+    private func performMove(_ items: [URL], to destination: URL) {
+        var firstError: String?
+        for item in items {
+            do {
+                try VaultStore.move(item, into: destination)
+            } catch {
+                if firstError == nil { firstError = error.localizedDescription }
+            }
+        }
+        if let firstError = firstError { message = firstError }
+        exitSelection()
+        reload()
     }
 
     @MainActor
     private func importPhotos(_ items: [PhotosPickerItem]) async {
         isImporting = true
-        defer {
-            selectedItems = []
-            isImporting = false
-            loadSavedPhotos()
+        importTotal = items.count
+        importProgress = 0
+        let destination = folderURL
+        var failed = 0
+
+        // 逐張處理：一次只在記憶體中保留一張原圖，選取再多張也不會暴增
+        for (index, item) in items.enumerated() {
+            if let rawData = try? await item.loadTransferable(type: Data.self) {
+                let saved = await Task.detached(priority: .utility) {
+                    VaultStore.saveJPEG(from: rawData, into: destination)
+                }.value
+                if !saved { failed += 1 }
+            } else {
+                failed += 1
+            }
+            importProgress = index + 1
         }
 
-        let folder = vaultDirectoryURL
-        for item in items {
-            guard let rawData = try? await item.loadTransferable(type: Data.self),
-                  let image = UIImage(data: rawData),
-                  let jpegData = image.jpegData(compressionQuality: 0.9) else {
-                continue
-            }
-            let fileURL = folder.appendingPathComponent("\(UUID().uuidString).jpg")
-            try? jpegData.write(to: fileURL, options: [.atomic])
+        selectedItems = []
+        isImporting = false
+        reload()
+        if failed > 0 {
+            message = "有 \(failed) 張照片無法匯入（格式不支援或讀取失敗），其餘 \(items.count - failed) 張已成功匯入。"
         }
     }
 }
+
+// MARK: - 小元件
+
+struct PhotoRef: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+struct ThumbnailView: View {
+    let url: URL
+    @State private var image: UIImage?
+
+    var body: some View {
+        Color.gray.opacity(0.2)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image = image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .task(id: url) {
+                let target = url
+                image = await Task.detached(priority: .utility) {
+                    VaultStore.thumbnail(for: target)
+                }.value
+            }
+    }
+}
+
+struct FolderTile: View {
+    let name: String
+
+    var body: some View {
+        Color.accentColor.opacity(0.12)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                VStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 36))
+                        .foregroundColor(.accentColor)
+                    Text(name)
+                        .font(.caption)
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 6)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+    }
+}
+
+struct SelectionBadge: View {
+    let isSelected: Bool
+
+    var body: some View {
+        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 22))
+            .foregroundColor(isSelected ? .accentColor : .white)
+            .background(Circle().fill(Color.black.opacity(isSelected ? 0 : 0.25)))
+            .padding(6)
+    }
+}
+
+// MARK: - 「移動到…」目的地選擇
+
+struct MoveDestinationView: View {
+    let items: [URL]
+    let onPick: (URL) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var nodes: [VaultFolderNode] {
+        VaultStore.folderTree(under: VaultStore.rootURL)
+    }
+
+    /// 目的地是否可用：不能是被移動資料夾本身或其子孫（避免循環），也不能是所有項目目前已在的位置
+    private func isValid(_ destination: URL) -> Bool {
+        for item in items where VaultStore.isDirectory(item) {
+            if VaultStore.isSameOrDescendant(destination, of: item) { return false }
+        }
+        let allAlreadyThere = items.allSatisfy {
+            VaultStore.isSamePath($0.deletingLastPathComponent(), destination)
+        }
+        return !allAlreadyThere
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                row(name: appDisplayName, icon: "tray.full", depth: 0, url: VaultStore.rootURL)
+                ForEach(nodes) { node in
+                    row(name: node.name, icon: "folder", depth: node.depth, url: node.url)
+                }
+            }
+            .navigationTitle("移動到…")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func row(name: String, icon: String, depth: Int, url: URL) -> some View {
+        let valid = isValid(url)
+        return Button {
+            onPick(url)
+            dismiss()
+        } label: {
+            Label(name, systemImage: icon)
+                .padding(.leading, CGFloat(depth) * 18)
+        }
+        .disabled(!valid)
+    }
+}
+
+// MARK: - 全螢幕檢視
 
 struct FullScreenPhotoView: View {
     let photoURL: URL
