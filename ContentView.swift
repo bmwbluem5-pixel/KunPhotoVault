@@ -206,11 +206,14 @@ enum VaultStore {
 
     /// 刪除資料夾與其下所有照片、子資料夾
     static func deleteFolderWithContents(_ folder: URL) throws {
+        evictThumbnails(for: [folder])
         try FileManager.default.removeItem(at: folder)
     }
 
     /// 批次刪除照片與資料夾（資料夾連同其下所有內容一起刪除）。已不存在的項目會略過。
+    /// 刪除前會先收集路徑並清掉對應縮圖快取。
     static func deleteItems(_ items: [URL]) throws {
+        evictThumbnails(for: items)
         var firstError: Error?
         for item in items {
             guard FileManager.default.fileExists(atPath: item.path) else { continue }
@@ -225,6 +228,7 @@ enum VaultStore {
 
     /// 只刪除資料夾本身，裡面的照片與子資料夾移到上一層（同名自動改名，不會覆蓋）
     static func dissolveFolder(_ folder: URL) throws {
+        evictThumbnails(for: [folder]) // 內容會換路徑，先清舊路徑的縮圖
         let parent = folder.deletingLastPathComponent()
         let fm = FileManager.default
         let children = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [])
@@ -233,6 +237,45 @@ enum VaultStore {
             try fm.moveItem(at: child, to: target)
         }
         try fm.removeItem(at: folder)
+    }
+
+    // MARK: 縮圖快取（鍵值為檔案路徑；不依賴 UIKit，方便測試）
+
+    private static var cachedThumbnailKeys = Set<String>()
+
+    /// 遞迴收集 items 底下所有照片路徑（資料夾會往下走）
+    static func photoURLs(under items: [URL]) -> [URL] {
+        var result: [URL] = []
+        for item in items {
+            if isDirectory(item) {
+                let entries = list(in: item)
+                result.append(contentsOf: photoURLs(under: entries.photos + entries.folders))
+            } else if photoExtensions.contains(item.pathExtension.lowercased()) {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    static func markThumbnailCached(for url: URL) {
+        cachedThumbnailKeys.insert(url.path)
+    }
+
+    static func isThumbnailCached(for url: URL) -> Bool {
+        cachedThumbnailKeys.contains(url.path)
+    }
+
+    static func evictThumbnail(for url: URL) {
+        cachedThumbnailKeys.remove(url.path)
+        #if canImport(UIKit)
+        thumbnailCache.removeObject(forKey: url.path as NSString)
+        #endif
+    }
+
+    static func evictThumbnails(for items: [URL]) {
+        for url in photoURLs(under: items) {
+            evictThumbnail(for: url)
+        }
     }
 
     // MARK: 匯入與縮圖
@@ -275,6 +318,7 @@ enum VaultStore {
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         let image = UIImage(cgImage: cgImage)
         thumbnailCache.setObject(image, forKey: key)
+        markThumbnailCached(for: url)
         return image
     }
 }
@@ -316,6 +360,7 @@ struct VaultFolderView: View {
     @State private var showMoveSheet = false
     @State private var moveItems: [URL] = []
     @State private var showBatchDelete = false
+    @State private var photoToDelete: URL?
     @State private var message: String?
 
     private let columns = [
@@ -351,9 +396,11 @@ struct VaultFolderView: View {
                 }
             }
             .fullScreenCover(item: $fullScreenPhoto) { photo in
-                FullScreenPhotoView(photoURL: photo.url) {
-                    fullScreenPhoto = nil
-                }
+                FullScreenPhotoView(
+                    photoURL: photo.url,
+                    onDismiss: { fullScreenPhoto = nil },
+                    onDelete: { deletePhoto(photo.url, dismissFullScreen: true) }
+                )
             }
             .sheet(isPresented: $showMoveSheet) {
                 MoveDestinationView(items: moveItems) { destination in
@@ -393,6 +440,12 @@ struct VaultFolderView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text(batchDeleteMessage)
+            }
+            .alert("刪除這張照片？", isPresented: photoDeleteBinding) {
+                Button("刪除", role: .destructive) { deletePhoto(photoToDelete) }
+                Button("取消", role: .cancel) { photoToDelete = nil }
+            } message: {
+                Text("刪除後無法復原。")
             }
             .onAppear { reload() }
     }
@@ -503,6 +556,11 @@ struct VaultFolderView: View {
                 } label: {
                     Label("移動到…", systemImage: "folder")
                 }
+                Button(role: .destructive) {
+                    photoToDelete = photo
+                } label: {
+                    Label("刪除", systemImage: "trash")
+                }
             }
         }
     }
@@ -582,6 +640,10 @@ struct VaultFolderView: View {
 
     private var messageBinding: Binding<Bool> {
         Binding(get: { message != nil }, set: { if !$0 { message = nil } })
+    }
+
+    private var photoDeleteBinding: Binding<Bool> {
+        Binding(get: { photoToDelete != nil }, set: { if !$0 { photoToDelete = nil } })
     }
 
     private var deleteDialogTitle: String {
@@ -664,6 +726,20 @@ struct VaultFolderView: View {
             message = error.localizedDescription
         }
         exitSelection()
+        reload()
+    }
+
+    private func deletePhoto(_ url: URL?, dismissFullScreen: Bool = false) {
+        photoToDelete = nil
+        if dismissFullScreen {
+            fullScreenPhoto = nil
+        }
+        guard let url = url else { return }
+        do {
+            try VaultStore.deleteItems([url])
+        } catch {
+            message = error.localizedDescription
+        }
         reload()
     }
 
@@ -874,9 +950,12 @@ struct MoveDestinationView: View {
 struct FullScreenPhotoView: View {
     let photoURL: URL
     let onDismiss: () -> Void
+    let onDelete: () -> Void
+
+    @State private var showDeleteConfirm = false
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack {
             Color.black.ignoresSafeArea()
 
             if let uiImage = UIImage(contentsOfFile: photoURL.path) {
@@ -886,12 +965,36 @@ struct FullScreenPhotoView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Button(action: onDismiss) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 30))
-                    .foregroundColor(.white.opacity(0.9))
-                    .padding()
+            VStack {
+                HStack {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(.white.opacity(0.9))
+                            .padding()
+                    }
+                    .accessibilityLabel("關閉")
+
+                    Spacer()
+
+                    Button {
+                        showDeleteConfirm = true
+                    } label: {
+                        Image(systemName: "trash.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(.white.opacity(0.9))
+                            .padding()
+                    }
+                    .accessibilityLabel("刪除")
+                }
+                Spacer()
             }
+        }
+        .alert("刪除這張照片？", isPresented: $showDeleteConfirm) {
+            Button("刪除", role: .destructive, action: onDelete)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("刪除後無法復原。")
         }
     }
 }
