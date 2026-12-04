@@ -2,6 +2,9 @@ import SwiftUI
 import PhotosUI
 import UIKit
 import ImageIO
+import AVFoundation
+import AVKit
+import UniformTypeIdentifiers
 
 /// 使用者看得到的 App 名稱（內部 Bundle ID／Target／資料夾路徑維持 KunPhotoVault，不可更動）
 let appDisplayName = "相片保險庫"
@@ -219,7 +222,20 @@ struct VaultFolderNode: Identifiable {
 }
 
 enum VaultStore {
-    static let photoExtensions: Set<String> = ["jpg", "jpeg"]
+    /// 照片：1.0 匯入的都是 jpg；1.1 起保存原始 HEIC／HEIF／JPEG／PNG
+    static let photoExtensions: Set<String> = ["jpg", "jpeg", "heic", "heif", "png"]
+    /// 影片：保存原始 mov／mp4／m4v
+    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+    /// 照片牆、搜尋、移動、刪除、統計都以這個集合為準（照片＋影片）
+    static let mediaExtensions: Set<String> = photoExtensions.union(videoExtensions)
+
+    static func isMediaFile(_ url: URL) -> Bool {
+        mediaExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func isVideo(_ url: URL) -> Bool {
+        videoExtensions.contains(url.pathExtension.lowercased())
+    }
 
     /// 根資料夾：Documents/VaultPhotos（與 Build 1 相同路徑）
     static var rootURL: URL {
@@ -281,7 +297,7 @@ enum VaultStore {
             let values = try? url.resourceValues(forKeys: [.creationDateKey, .isDirectoryKey])
             if values?.isDirectory == true {
                 folders.append(url)
-            } else if photoExtensions.contains(url.pathExtension.lowercased()) {
+            } else if isMediaFile(url) {
                 photos.append((url, values?.creationDate ?? .distantPast))
             }
         }
@@ -421,14 +437,14 @@ enum VaultStore {
 
     private static var cachedThumbnailKeys = Set<String>()
 
-    /// 遞迴收集 items 底下所有照片路徑（資料夾會往下走）
+    /// 遞迴收集 items 底下所有照片與影片路徑（資料夾會往下走）
     static func photoURLs(under items: [URL]) -> [URL] {
         var result: [URL] = []
         for item in items {
             if isDirectory(item) {
                 let entries = list(in: item)
                 result.append(contentsOf: photoURLs(under: entries.photos + entries.folders))
-            } else if photoExtensions.contains(item.pathExtension.lowercased()) {
+            } else if isMediaFile(item) {
                 result.append(item)
             }
         }
@@ -446,6 +462,7 @@ enum VaultStore {
     static func evictThumbnail(for url: URL) {
         cachedThumbnailKeys.remove(url.path)
         evictSearchMeta(for: url)
+        evictVideoDuration(for: url)
         #if canImport(UIKit)
         thumbnailCache.removeObject(forKey: url.path as NSString) // 相容舊的未分尺寸鍵
         for size in thumbnailPixelSizes {
@@ -480,6 +497,7 @@ enum VaultStore {
     }
 
     static func readEXIF(from url: URL) -> (date: Date?, make: String?, model: String?) {
+        if isVideo(url) { return readVideoMetadata(from: url) }
         #if canImport(ImageIO)
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
@@ -506,6 +524,32 @@ enum VaultStore {
         #else
         return (nil, nil, nil)
         #endif
+    }
+
+    /// 影片的拍攝日期與相機型號（QuickTime／通用中繼資料）。讀不到就回傳 nil，搜尋仍可用檔名、資料夾、匯入日期。
+    static func readVideoMetadata(from url: URL) -> (date: Date?, make: String?, model: String?) {
+        let asset = AVURLAsset(url: url)
+        let items = asset.commonMetadata + asset.metadata(forFormat: .quickTimeMetadata)
+        var date: Date?
+        var make: String?
+        var model: String?
+        for item in items {
+            let key = item.identifier?.rawValue ?? ""
+            if date == nil, item.commonKey == .commonKeyCreationDate || key == AVMetadataIdentifier.quickTimeMetadataCreationDate.rawValue {
+                if let d = item.dateValue {
+                    date = d
+                } else if let raw = item.stringValue {
+                    date = ISO8601DateFormatter().date(from: raw) ?? PhotoSearch.parseEXIFDate(raw)
+                }
+            }
+            if make == nil, item.commonKey == .commonKeyMake || key == AVMetadataIdentifier.quickTimeMetadataMake.rawValue {
+                make = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if model == nil, item.commonKey == .commonKeyModel || key == AVMetadataIdentifier.quickTimeMetadataModel.rawValue {
+                model = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return (date, make, model)
     }
 
     static func searchRecord(for url: URL) -> PhotoSearchRecord {
@@ -569,42 +613,101 @@ enum VaultStore {
 
     // MARK: 匯入與縮圖
 
-    /// 將原始影像資料轉成 JPEG 存入指定資料夾。autoreleasepool 讓大量匯入時每張圖的暫存記憶體即時釋放。
-    /// 優先用 ImageIO 寫入，盡量保留 EXIF（拍攝日期、相機型號）。失敗則退回 UIImage 重編碼（會失去 EXIF）。
-    /// 檔名仍用 UUID，以保持與 Build 1 相同的儲存方式、避免原檔名衝突。
-    static func saveJPEG(from rawData: Data, into directory: URL) -> Bool {
+    /// 影像格式（UTType identifier）對應副檔名。只有這四種會「原檔照存」。
+    static func originalImageExtension(forTypeIdentifier identifier: String) -> String? {
+        guard let type = UTType(identifier) else { return nil }
+        if type.conforms(to: .heic) { return "heic" }
+        if type.conforms(to: .heif) { return "heif" }
+        if type.conforms(to: .jpeg) { return "jpg" }
+        if type.conforms(to: .png) { return "png" }
+        return nil
+    }
+
+    /// 1.1：把相簿給的原始影像位元組「原封不動」存進保險庫，不再重新壓縮，EXIF／拍攝資訊完整保留。
+    /// 用 ImageIO 讀出實際格式（HEIC／HEIF／JPEG／PNG）決定副檔名；檔名仍是 UUID，與 1.0 相同。
+    /// 其他少見格式（GIF、TIFF、RAW 等）照片牆無法列出，才退回轉成 JPEG（盡量保留中繼資料）。
+    static func saveOriginalImage(from rawData: Data, into directory: URL) -> Bool {
         autoreleasepool {
-            let fileURL = directory.appendingPathComponent("\(UUID().uuidString).jpg")
-            if saveJPEGPreservingMetadata(rawData, to: fileURL) {
-                return true
-            }
-            guard let image = UIImage(data: rawData),
-                  let jpegData = image.jpegData(compressionQuality: 0.9) else {
+            guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+                  CGImageSourceGetCount(source) > 0,
+                  let sourceType = CGImageSourceGetType(source) else {
                 return false
             }
-            do {
-                try jpegData.write(to: fileURL, options: [.atomic])
-                return true
-            } catch {
-                return false
+            let typeIdentifier = sourceType as String
+            if let ext = originalImageExtension(forTypeIdentifier: typeIdentifier) {
+                let fileURL = directory.appendingPathComponent("\(UUID().uuidString).\(ext)")
+                do {
+                    try rawData.write(to: fileURL, options: [.atomic])
+                    return true
+                } catch {
+                    return false
+                }
             }
+            return saveFallbackJPEG(source: source, into: directory)
         }
     }
 
-    private static func saveJPEGPreservingMetadata(_ rawData: Data, to fileURL: URL) -> Bool {
-        #if canImport(ImageIO)
-        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
-              let destination = CGImageDestinationCreateWithURL(fileURL as CFURL, "public.jpeg" as CFString, 1, nil) else {
+    /// 僅供不支援格式使用：轉成 JPEG（保留原本的中繼資料字典）
+    private static func saveFallbackJPEG(source: CGImageSource, into directory: URL) -> Bool {
+        let fileURL = directory.appendingPathComponent("\(UUID().uuidString).jpg")
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let destination = CGImageDestinationCreateWithURL(fileURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
             return false
         }
         var props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
         props[kCGImageDestinationLossyCompressionQuality] = 0.9
         CGImageDestinationAddImage(destination, cgImage, props as CFDictionary)
         return CGImageDestinationFinalize(destination)
-        #else
-        return false
-        #endif
+    }
+
+    /// 影片副檔名：保留 mov／mp4／m4v，其他依 UTType 判斷，最後退回 mov
+    static func videoExtension(for fileURL: URL) -> String {
+        let ext = fileURL.pathExtension.lowercased()
+        if videoExtensions.contains(ext) { return ext }
+        if let type = UTType(filenameExtension: ext) {
+            if type.conforms(to: .mpeg4Movie) { return "mp4" }
+            if type.conforms(to: .appleProtectedMPEG4Video) { return "m4v" }
+            if let m4v = UTType("com.apple.m4v-video"), type.conforms(to: m4v) { return "m4v" }
+        }
+        return "mov"
+    }
+
+    /// 把匯入時暫存的影片檔「移動」進保險庫（同一個 App 容器內是改名，不會再複製一次，也不會整包讀進記憶體）
+    static func storeImportedVideo(at tempURL: URL, into directory: URL) -> Bool {
+        let fileURL = directory.appendingPathComponent("\(UUID().uuidString).\(videoExtension(for: tempURL))")
+        do {
+            try FileManager.default.moveItem(at: tempURL, to: fileURL)
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            return false
+        }
+    }
+
+    // MARK: 影片長度（快取）
+
+    private static var videoDurationCache: [String: Double] = [:]
+    private static let videoDurationLock = NSLock()
+
+    static func evictVideoDuration(for url: URL) {
+        videoDurationLock.lock()
+        videoDurationCache.removeValue(forKey: url.path)
+        videoDurationLock.unlock()
+    }
+
+    /// 影片長度（秒）。在背景執行緒呼叫。
+    static func videoDuration(for url: URL) -> Double? {
+        guard isVideo(url) else { return nil }
+        videoDurationLock.lock()
+        let cached = videoDurationCache[url.path]
+        videoDurationLock.unlock()
+        if let cached = cached { return cached }
+        let seconds = AVURLAsset(url: url).duration.seconds
+        guard seconds.isFinite, seconds >= 0 else { return nil }
+        videoDurationLock.lock()
+        videoDurationCache[url.path] = seconds
+        videoDurationLock.unlock()
+        return seconds
     }
 
     private static let thumbnailCache: NSCache<NSString, UIImage> = {
@@ -623,6 +726,12 @@ enum VaultStore {
     static func thumbnail(for url: URL, maxPixel: CGFloat = 320) -> UIImage? {
         let key = thumbnailCacheKey(url, maxPixel: maxPixel)
         if let cached = thumbnailCache.object(forKey: key) { return cached }
+        if isVideo(url) {
+            guard let image = videoThumbnail(for: url, maxPixel: maxPixel) else { return nil }
+            thumbnailCache.setObject(image, forKey: key)
+            markThumbnailCached(for: url)
+            return image
+        }
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else { return nil }
         let options: [CFString: Any] = [
@@ -636,6 +745,64 @@ enum VaultStore {
         thumbnailCache.setObject(image, forKey: key)
         markThumbnailCached(for: url)
         return image
+    }
+
+    /// 影片縮圖：AVAssetImageGenerator 取開頭附近一格，套用影片方向
+    static func videoThumbnail(for url: URL, maxPixel: CGFloat) -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
+        let duration = asset.duration.seconds
+        let seconds = (duration.isFinite && duration > 0) ? min(1.0, duration / 2) : 0
+        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        guard let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
+    /// 全螢幕用的照片：以 ImageIO 解碼（支援 HEIC／PNG／JPEG，套用 EXIF 方向），最長邊限制避免大圖吃光記憶體
+    static func fullImage(for url: URL, maxPixel: CGFloat = 3072) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
+    /// 長度顯示，例如 0:42、12:05、1:02:03
+    static func formatDuration(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+// MARK: - 影片匯入（以檔案方式接收，不整包讀進記憶體）
+
+struct VaultVideoFile: Transferable {
+    /// 已複製到 App 暫存區的影片檔，之後由 VaultStore.storeImportedVideo 移進保險庫
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            // received.file 只在這個區塊內有效，必須先複製出來
+            let ext = VaultStore.videoExtension(for: received.file)
+            let temp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("vault-import-\(UUID().uuidString)")
+                .appendingPathExtension(ext)
+            try FileManager.default.copyItem(at: received.file, to: temp)
+            return VaultVideoFile(url: temp)
+        }
     }
 }
 
@@ -671,7 +838,7 @@ struct VaultFolderView: View {
     @State private var importProgress = 0
     @State private var importTotal = 0
 
-    @State private var fullScreenPhoto: PhotoRef?
+    @State private var fullScreenPhoto: MediaPagerRef?
 
     @State private var isSelecting = false
     @State private var selection: Set<URL> = []
@@ -732,7 +899,7 @@ struct VaultFolderView: View {
             if isSearchRunning && searchResults.isEmpty {
                 return "搜尋中…"
             }
-            return "\(searchResults.count) 張結果"
+            return "\(searchResults.count) 項結果"
         }
         if isSelecting {
             return "已選 \(selection.count) 項"
@@ -768,10 +935,11 @@ struct VaultFolderView: View {
                 }
             }
             .fullScreenCover(item: $fullScreenPhoto) { photo in
-                FullScreenPhotoView(
-                    photoURL: photo.url,
+                FullScreenMediaPager(
+                    items: photo.items,
+                    startURL: photo.startURL,
                     onDismiss: { fullScreenPhoto = nil },
-                    onDelete: { deletePhoto(photo.url, dismissFullScreen: true) }
+                    onDelete: { url in deletePhoto(url, dismissFullScreen: true) }
                 )
             }
             .sheet(isPresented: $showMoveSheet) {
@@ -813,7 +981,7 @@ struct VaultFolderView: View {
             } message: {
                 Text(batchDeleteMessage)
             }
-            .alert("刪除這張照片？", isPresented: photoDeleteBinding) {
+            .alert(photoDeleteTitle, isPresented: photoDeleteBinding) {
                 Button("刪除", role: .destructive) { deletePhoto(photoToDelete) }
                 Button("取消", role: .cancel) { photoToDelete = nil }
             } message: {
@@ -873,7 +1041,7 @@ struct VaultFolderView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 40))
                     .foregroundColor(.secondary)
-                Text("找不到符合「\(activeSearchQuery)」的照片")
+                Text("找不到符合「\(activeSearchQuery)」的照片或影片")
                     .font(.headline)
                     .multilineTextAlignment(.center)
                 Text("目前可搜檔名、資料夾名稱、拍攝或匯入日期（例如 2026、12月、2026-12），以及相機型號。尚不支援依照片內容搜尋，因此「鬆餅」只有檔名或資料夾名稱含這幾個字時才找得到。")
@@ -899,7 +1067,7 @@ struct VaultFolderView: View {
     @ViewBuilder
     private func searchPhotoCell(_ record: PhotoSearchRecord) -> some View {
         Button {
-            fullScreenPhoto = PhotoRef(url: record.url)
+            fullScreenPhoto = MediaPagerRef(items: searchResults.map { $0.url }, startURL: record.url)
         } label: {
             ThumbnailView(url: record.url, maxPixel: thumbnailMaxPixel)
         }
@@ -918,9 +1086,9 @@ struct VaultFolderView: View {
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.system(size: 48))
                 .foregroundColor(.secondary)
-            Text(isRoot ? "尚未儲存任何照片" : "這個資料夾是空的")
+            Text(isRoot ? "尚未儲存任何照片或影片" : "這個資料夾是空的")
                 .font(.headline)
-            Text("點擊右上角「＋」從相簿複製照片到保險庫（可一次選取任意數量）。要用「選取」一次移動或刪除多張照片，資料夾請從「⋯」選單新增。原圖刪除也不受影響。")
+            Text("點擊右上角「＋」從相簿複製照片或影片到保險庫（保留原始檔，可一次選取任意數量）。要用「選取」一次移動或刪除多個項目，資料夾請從「⋯」選單新增。相簿原檔刪除也不受影響。")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -973,7 +1141,7 @@ struct VaultFolderView: View {
             if isSelecting {
                 toggleSelection(photo)
             } else {
-                fullScreenPhoto = PhotoRef(url: photo)
+                fullScreenPhoto = MediaPagerRef(items: photos, startURL: photo)
             }
         } label: {
             ThumbnailView(url: photo, maxPixel: thumbnailMaxPixel)
@@ -1016,7 +1184,9 @@ struct VaultFolderView: View {
                 PhotosPicker(
                     selection: $selectedItems,
                     maxSelectionCount: nil, // nil = 不限張數（Build 1 為 10 張）
-                    matching: .images
+                    matching: .any(of: [.images, .videos]),
+                    // .current：不要轉檔，拿到相簿裡的原始格式（HEIC 維持 HEIC、HEVC 影片維持原檔）
+                    preferredItemEncoding: .current
                 ) {
                     if isImporting {
                         ProgressView()
@@ -1082,6 +1252,11 @@ struct VaultFolderView: View {
         Binding(get: { photoToDelete != nil }, set: { if !$0 { photoToDelete = nil } })
     }
 
+    private var photoDeleteTitle: String {
+        if let url = photoToDelete, VaultStore.isVideo(url) { return "刪除這部影片？" }
+        return "刪除這張照片？"
+    }
+
     private var deleteDialogTitle: String {
         "刪除資料夾「\(deleteTarget?.lastPathComponent ?? "")」？"
     }
@@ -1090,7 +1265,7 @@ struct VaultFolderView: View {
         guard let target = deleteTarget else { return "" }
         let counts = VaultStore.countContents(of: target)
         if counts.photos == 0 && counts.folders == 0 { return "這個資料夾是空的。" }
-        return "裡面共有 \(counts.photos) 張照片、\(counts.folders) 個子資料夾。刪除內容後無法復原。"
+        return "裡面共有 \(counts.photos) 個照片／影片、\(counts.folders) 個子資料夾。刪除內容後無法復原。"
     }
 
     private var batchDeleteMessage: String {
@@ -1106,12 +1281,12 @@ struct VaultFolderView: View {
 
         var parts: [String] = []
         if !selectedPhotos.isEmpty {
-            parts.append("\(selectedPhotos.count) 張照片")
+            parts.append("\(selectedPhotos.count) 個照片／影片")
         }
         if !selectedFolders.isEmpty {
             var folderPart = "\(selectedFolders.count) 個資料夾"
             if nestedPhotos > 0 || nestedFolders > 0 {
-                folderPart += "（內含 \(nestedPhotos) 張照片、\(nestedFolders) 個子資料夾）"
+                folderPart += "（內含 \(nestedPhotos) 個照片／影片、\(nestedFolders) 個子資料夾）"
             }
             parts.append(folderPart)
         }
@@ -1259,11 +1434,23 @@ struct VaultFolderView: View {
         let destination = folderURL
         var failed = 0
 
-        // 逐張處理：一次只在記憶體中保留一張原圖，選取再多張也不會暴增
+        // 逐項處理：照片一次只在記憶體中保留一張原圖；影片以檔案方式接收，不讀進記憶體
         for (index, item) in items.enumerated() {
-            if let rawData = try? await item.loadTransferable(type: Data.self) {
+            // 只有「是影片、而且不是照片」才走影片流程（原況照片 Live Photo 仍當照片匯入靜態圖）
+            let types = item.supportedContentTypes
+            let isVideoItem = types.contains { $0.conforms(to: .movie) } && !types.contains { $0.conforms(to: .image) }
+            if isVideoItem {
+                if let video = try? await item.loadTransferable(type: VaultVideoFile.self) {
+                    let saved = await Task.detached(priority: .utility) {
+                        VaultStore.storeImportedVideo(at: video.url, into: destination)
+                    }.value
+                    if !saved { failed += 1 }
+                } else {
+                    failed += 1
+                }
+            } else if let rawData = try? await item.loadTransferable(type: Data.self) {
                 let saved = await Task.detached(priority: .utility) {
-                    VaultStore.saveJPEG(from: rawData, into: destination)
+                    VaultStore.saveOriginalImage(from: rawData, into: destination)
                 }.value
                 if !saved { failed += 1 }
             } else {
@@ -1276,22 +1463,31 @@ struct VaultFolderView: View {
         isImporting = false
         reload()
         if failed > 0 {
-            message = "有 \(failed) 張照片無法匯入（格式不支援或讀取失敗），其餘 \(items.count - failed) 張已成功匯入。"
+            message = "有 \(failed) 個項目無法匯入（格式不支援或讀取失敗），其餘 \(items.count - failed) 個已成功匯入。"
         }
     }
 }
 
 // MARK: - 小元件
 
-struct PhotoRef: Identifiable {
-    let url: URL
-    var id: URL { url }
+/// 全螢幕檢視：可左右滑動的照片＋影片序列，從 startURL 開始
+struct MediaPagerRef: Identifiable {
+    let items: [URL]
+    let startURL: URL
+    var id: URL { startURL }
 }
 
 struct ThumbnailView: View {
     let url: URL
     var maxPixel: CGFloat = 320
     @State private var image: UIImage?
+    @State private var durationText: String?
+
+    private var accessibilityText: String {
+        guard VaultStore.isVideo(url) else { return "照片" }
+        if let text = durationText { return "影片，長度 " + text }
+        return "影片"
+    }
 
     var body: some View {
         Color.gray.opacity(0.2)
@@ -1303,15 +1499,50 @@ struct ThumbnailView: View {
                         .scaledToFill()
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                if VaultStore.isVideo(url) {
+                    VideoBadge(durationText: durationText, compact: maxPixel <= 160)
+                }
+            }
             .clipped()
             .contentShape(Rectangle())
+            .accessibilityLabel(accessibilityText)
             .task(id: "\(url.path)-\(Int(maxPixel))") {
                 let target = url
                 let size = maxPixel
                 image = await Task.detached(priority: .utility) {
                     VaultStore.thumbnail(for: target, maxPixel: size)
                 }.value
+                if VaultStore.isVideo(target) {
+                    let seconds = await Task.detached(priority: .utility) {
+                        VaultStore.videoDuration(for: target)
+                    }.value
+                    durationText = seconds.map { VaultStore.formatDuration($0) }
+                }
             }
+    }
+}
+
+/// 照片牆上的影片標記：右下角顯示 ▶︎ 與長度（例如 0:42）
+struct VideoBadge: View {
+    let durationText: String?
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Image(systemName: "play.fill")
+                .font(.system(size: compact ? 7 : 9, weight: .bold))
+            if let text = durationText {
+                Text(text)
+                    .font(.system(size: compact ? 9 : 11, weight: .semibold).monospacedDigit())
+            }
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, compact ? 3 : 5)
+        .padding(.vertical, compact ? 1 : 2)
+        .background(Capsule().fill(Color.black.opacity(0.55)))
+        .padding(compact ? 2 : 4)
+        .allowsHitTesting(false)
     }
 }
 
@@ -1412,34 +1643,51 @@ struct MoveDestinationView: View {
     }
 }
 
-// MARK: - 全螢幕檢視
+// MARK: - 全螢幕檢視（照片＋影片混合，可左右滑動切換，下滑關閉）
 
-struct FullScreenPhotoView: View {
-    let photoURL: URL
+struct FullScreenMediaPager: View {
+    let items: [URL]
     let onDismiss: () -> Void
-    let onDelete: () -> Void
+    let onDelete: (URL) -> Void
 
+    @State private var currentURL: URL
     @State private var showDeleteConfirm = false
     @State private var dragOffset: CGSize = .zero
+
+    init(items: [URL], startURL: URL, onDismiss: @escaping () -> Void, onDelete: @escaping (URL) -> Void) {
+        self.items = items.contains(startURL) ? items : [startURL]
+        self.onDismiss = onDismiss
+        self.onDelete = onDelete
+        _currentURL = State(initialValue: startURL)
+    }
 
     private var dragOpacity: Double {
         FullScreenDismiss.backgroundOpacity(translationY: dragOffset.height)
     }
 
+    private var currentIsVideo: Bool { VaultStore.isVideo(currentURL) }
+
+    private var deleteTitle: String {
+        currentIsVideo ? "刪除這部影片？" : "刪除這張照片？"
+    }
+
     var body: some View {
+        let currentIndex = items.firstIndex(of: currentURL) ?? 0
         ZStack {
             Color.black
                 .opacity(dragOpacity)
                 .ignoresSafeArea()
 
-            if let uiImage = UIImage(contentsOfFile: photoURL.path) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .offset(dragOffset)
-                    .gesture(dismissDrag)
+            TabView(selection: $currentURL) {
+                ForEach(Array(items.enumerated()), id: \.element) { index, url in
+                    page(for: url, index: index, currentIndex: currentIndex)
+                        .tag(url)
+                }
             }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea()
+            .offset(y: dragOffset.height)
+            .simultaneousGesture(dismissDrag)
 
             VStack {
                 HStack {
@@ -1450,6 +1698,17 @@ struct FullScreenPhotoView: View {
                             .padding()
                     }
                     .accessibilityLabel("關閉")
+
+                    Spacer()
+
+                    if items.count > 1 {
+                        Text("\(currentIndex + 1) / \(items.count)")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.black.opacity(0.35)))
+                    }
 
                     Spacer()
 
@@ -1468,21 +1727,49 @@ struct FullScreenPhotoView: View {
             .opacity(dragOpacity)
             .allowsHitTesting(dragOffset == .zero)
         }
-        .alert("刪除這張照片？", isPresented: $showDeleteConfirm) {
-            Button("刪除", role: .destructive, action: onDelete)
+        .alert(deleteTitle, isPresented: $showDeleteConfirm) {
+            Button("刪除", role: .destructive) { onDelete(currentURL) }
             Button("取消", role: .cancel) {}
         } message: {
             Text("刪除後無法復原。")
         }
+        .onChange(of: currentURL) { _ in
+            dragOffset = .zero
+        }
+        .onDisappear {
+            // 讓其他 App（例如音樂）在離開全螢幕後可以恢復播放
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
+    /// 只實際載入目前這一頁與左右各一頁，其餘頁面是空白，避免大量原圖／影片同時佔用記憶體
+    @ViewBuilder
+    private func page(for url: URL, index: Int, currentIndex: Int) -> some View {
+        if abs(index - currentIndex) <= 1 {
+            if VaultStore.isVideo(url) {
+                FullScreenVideoPage(url: url, isActive: url == currentURL)
+            } else {
+                FullScreenPhotoPage(url: url)
+            }
+        } else {
+            Color.clear
+        }
+    }
+
+    /// 與 1.0 相同的下滑關閉規則；只有「往下為主」的拖曳才會移動畫面，水平滑動留給左右換頁
     private var dismissDrag: some Gesture {
-        DragGesture()
+        DragGesture(minimumDistance: 12)
             .onChanged { value in
                 guard !showDeleteConfirm else { return }
-                dragOffset = value.translation
+                let t = value.translation
+                if t.height > 0 && t.height > abs(t.width) {
+                    dragOffset = CGSize(width: 0, height: t.height)
+                } else if dragOffset != .zero {
+                    dragOffset = .zero
+                }
             }
             .onEnded { value in
+                guard !showDeleteConfirm else { return }
                 let shouldClose = FullScreenDismiss.shouldDismiss(
                     translationY: value.translation.height,
                     predictedEndY: value.predictedEndTranslation.height,
@@ -1496,5 +1783,100 @@ struct FullScreenPhotoView: View {
                     }
                 }
             }
+    }
+}
+
+/// 全螢幕單張照片（HEIC／HEIF／JPEG／PNG 都用 ImageIO 解碼）
+struct FullScreenPhotoPage: View {
+    let url: URL
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        ZStack {
+            if let image = image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else if failed {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 32))
+                    Text("無法開啟這張照片")
+                        .font(.subheadline)
+                }
+                .foregroundColor(.white.opacity(0.7))
+            } else {
+                ProgressView()
+                    .tint(.white)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .task(id: url) {
+            let target = url
+            let loaded = await Task.detached(priority: .userInitiated) {
+                VaultStore.fullImage(for: target)
+            }.value
+            image = loaded
+            failed = (loaded == nil)
+        }
+    }
+}
+
+/// 全螢幕影片：AVKit VideoPlayer。成為目前頁面時自動播放，滑走就暫停，離開畫面就釋放播放器
+struct FullScreenVideoPage: View {
+    let url: URL
+    let isActive: Bool
+
+    @State private var player: AVPlayer?
+    @State private var poster: UIImage?
+
+    var body: some View {
+        ZStack {
+            if let player = player {
+                VideoPlayer(player: player)
+            } else if let poster = poster {
+                Image(uiImage: poster)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                ProgressView()
+                    .tint(.white)
+            }
+        }
+        // 上方留給關閉／刪除按鈕，避免蓋住播放器自己的控制鈕
+        .padding(.top, 60)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: url) {
+            let target = url
+            poster = await Task.detached(priority: .userInitiated) {
+                VaultStore.thumbnail(for: target, maxPixel: 400)
+            }.value
+        }
+        .onAppear {
+            if isActive { startPlayback() }
+        }
+        .onChange(of: isActive) { active in
+            if active {
+                startPlayback()
+            } else {
+                player?.pause()
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+
+    private func startPlayback() {
+        // .playback：靜音開關打開時也能聽到影片聲音（與系統「照片」相同）
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if player == nil {
+            player = AVPlayer(url: url)
+        }
+        player?.play()
     }
 }
