@@ -209,6 +209,20 @@ enum VaultStore {
         try FileManager.default.removeItem(at: folder)
     }
 
+    /// 批次刪除照片與資料夾（資料夾連同其下所有內容一起刪除）。已不存在的項目會略過。
+    static func deleteItems(_ items: [URL]) throws {
+        var firstError: Error?
+        for item in items {
+            guard FileManager.default.fileExists(atPath: item.path) else { continue }
+            do {
+                try FileManager.default.removeItem(at: item)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError = firstError { throw firstError }
+    }
+
     /// 只刪除資料夾本身，裡面的照片與子資料夾移到上一層（同名自動改名，不會覆蓋）
     static func dissolveFolder(_ folder: URL) throws {
         let parent = folder.deletingLastPathComponent()
@@ -301,6 +315,7 @@ struct VaultFolderView: View {
     @State private var deleteTarget: URL?
     @State private var showMoveSheet = false
     @State private var moveItems: [URL] = []
+    @State private var showBatchDelete = false
     @State private var message: String?
 
     private let columns = [
@@ -308,15 +323,27 @@ struct VaultFolderView: View {
     ]
 
     private var title: String {
-        isRoot ? appDisplayName : folderURL.lastPathComponent
+        if isSelecting {
+            return "已選 \(selection.count) 項"
+        }
+        return isRoot ? appDisplayName : folderURL.lastPathComponent
+    }
+
+    private var allItems: [URL] { folders + photos }
+
+    private var isAllSelected: Bool {
+        !allItems.isEmpty && allItems.allSatisfy { selection.contains($0) }
     }
 
     var body: some View {
         content
             .navigationTitle(title)
-            .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
+            .navigationBarTitleDisplayMode(isSelecting || !isRoot ? .inline : .large)
+            .navigationBarBackButtonHidden(isSelecting)
             .toolbar { toolbarContent }
-            .toolbar(isSelecting ? .visible : .hidden, for: .bottomBar)
+            .safeAreaInset(edge: .bottom) {
+                if isSelecting { selectionActionBar }
+            }
             .onChange(of: selectedItems) { newItems in
                 guard !newItems.isEmpty else { return }
                 Task {
@@ -361,6 +388,12 @@ struct VaultFolderView: View {
             } message: {
                 Text(message ?? "")
             }
+            .alert("刪除已選項目？", isPresented: $showBatchDelete) {
+                Button("刪除", role: .destructive) { deleteSelection() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text(batchDeleteMessage)
+            }
             .onAppear { reload() }
     }
 
@@ -398,7 +431,7 @@ struct VaultFolderView: View {
                 .foregroundColor(.secondary)
             Text(isRoot ? "尚未儲存任何照片" : "這個資料夾是空的")
                 .font(.headline)
-            Text("點擊右上角「＋」從相簿複製照片到保險庫（可一次選取任意數量），也可以從「⋯」選單新增資料夾來分類。原圖刪除也不受影響。")
+            Text("點擊右上角「＋」從相簿複製照片到保險庫（可一次選取任意數量）。要用「選取」一次移動或刪除多張照片，資料夾請從「⋯」選單新增。原圖刪除也不受影響。")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -480,8 +513,12 @@ struct VaultFolderView: View {
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .navigationBarTrailing) {
             if isSelecting {
+                Button(isAllSelected ? "取消全選" : "全選") { toggleSelectAll() }
+                    .disabled(allItems.isEmpty)
                 Button("完成") { exitSelection() }
             } else {
+                Button("選取") { enterSelection() }
+                    .disabled(allItems.isEmpty || isImporting)
                 PhotosPicker(
                     selection: $selectedItems,
                     maxSelectionCount: nil, // nil = 不限張數（Build 1 為 10 張）
@@ -494,7 +531,6 @@ struct VaultFolderView: View {
                     }
                 }
                 .disabled(isImporting)
-
                 Menu {
                     Button {
                         newFolderName = ""
@@ -502,28 +538,36 @@ struct VaultFolderView: View {
                     } label: {
                         Label("新增資料夾", systemImage: "folder.badge.plus")
                     }
-                    Button {
-                        isSelecting = true
-                        selection = []
-                    } label: {
-                        Label("選取項目", systemImage: "checkmark.circle")
-                    }
-                    .disabled(folders.isEmpty && photos.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
             }
         }
-        ToolbarItemGroup(placement: .bottomBar) {
-            if isSelecting {
-                Button("移動到… (\(selection.count))") {
-                    moveItems = Array(selection)
-                    showMoveSheet = true
-                }
-                .disabled(selection.isEmpty)
-                Spacer()
+    }
+
+    /// 用 safeAreaInset 自訂底部工具列，避免 iOS 16 NavigationStack 的 .toolbar(..., for: .bottomBar) 有時不會出現
+    private var selectionActionBar: some View {
+        HStack(spacing: 16) {
+            Button {
+                moveItems = Array(selection)
+                showMoveSheet = true
+            } label: {
+                Label("移動到…", systemImage: "folder")
             }
+            .disabled(selection.isEmpty)
+
+            Spacer()
+
+            Button(role: .destructive) {
+                showBatchDelete = true
+            } label: {
+                Label("刪除", systemImage: "trash")
+            }
+            .disabled(selection.isEmpty)
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(.bar)
     }
 
     // MARK: Binding 輔助
@@ -551,6 +595,32 @@ struct VaultFolderView: View {
         return "裡面共有 \(counts.photos) 張照片、\(counts.folders) 個子資料夾。刪除內容後無法復原。"
     }
 
+    private var batchDeleteMessage: String {
+        let selectedPhotos = photos.filter { selection.contains($0) }
+        let selectedFolders = folders.filter { selection.contains($0) }
+        var nestedPhotos = 0
+        var nestedFolders = 0
+        for folder in selectedFolders {
+            let counts = VaultStore.countContents(of: folder)
+            nestedPhotos += counts.photos
+            nestedFolders += counts.folders
+        }
+
+        var parts: [String] = []
+        if !selectedPhotos.isEmpty {
+            parts.append("\(selectedPhotos.count) 張照片")
+        }
+        if !selectedFolders.isEmpty {
+            var folderPart = "\(selectedFolders.count) 個資料夾"
+            if nestedPhotos > 0 || nestedFolders > 0 {
+                folderPart += "（內含 \(nestedPhotos) 張照片、\(nestedFolders) 個子資料夾）"
+            }
+            parts.append(folderPart)
+        }
+        let summary = parts.isEmpty ? "已選項目" : parts.joined(separator: "與")
+        return "即將刪除 \(summary)。刪除後無法復原。"
+    }
+
     // MARK: 動作
 
     private func reload() {
@@ -568,9 +638,33 @@ struct VaultFolderView: View {
         }
     }
 
+    private func enterSelection() {
+        selection = []
+        isSelecting = true
+    }
+
+    private func toggleSelectAll() {
+        if isAllSelected {
+            selection = []
+        } else {
+            selection = Set(allItems)
+        }
+    }
+
     private func exitSelection() {
         isSelecting = false
         selection = []
+    }
+
+    private func deleteSelection() {
+        let items = Array(selection)
+        do {
+            try VaultStore.deleteItems(items)
+        } catch {
+            message = error.localizedDescription
+        }
+        exitSelection()
+        reload()
     }
 
     private func createFolder() {
