@@ -6,6 +6,184 @@ import ImageIO
 /// 使用者看得到的 App 名稱（內部 Bundle ID／Target／資料夾路徑維持 KunPhotoVault，不可更動）
 let appDisplayName = "相片保險庫"
 
+// MARK: - 網格密度（捏合縮放，純邏輯可單測）
+
+enum GridDensity {
+    /// 由疏到密；3 欄約為大圖，10 欄在一個畫面可顯示 50 格以上
+    static let levels = [3, 4, 5, 7, 10]
+    static let defaultColumns = 4
+    /// 每跨過一次這個倍率就切一層。大於 1 是放大（格子變大、欄數變少）
+    static let stepThreshold: CGFloat = 1.25
+
+    static func nearest(_ columns: Int) -> Int {
+        levels.min(by: { abs($0 - columns) < abs($1 - columns) }) ?? defaultColumns
+    }
+
+    static func index(of columns: Int) -> Int {
+        levels.firstIndex(of: nearest(columns)) ?? 1
+    }
+
+    /// 依捏合倍率，從起始欄數對到最接近的密度階層
+    static func columnCount(from current: Int, magnification: CGFloat, stepThreshold: CGFloat = stepThreshold) -> Int {
+        let safeMag = max(Double(magnification), 0.01)
+        let steps = (log(safeMag) / log(Double(stepThreshold))).rounded()
+        let newIndex = min(max(index(of: current) - Int(steps), 0), levels.count - 1)
+        return levels[newIndex]
+    }
+
+    static func spacing(for columns: Int) -> CGFloat {
+        nearest(columns) >= 7 ? 2 : 4
+    }
+
+    /// 縮圖最大邊長（像素），配合格子大小與 @3x，避免密格載入過大圖
+    static func thumbnailMaxPixel(for columns: Int) -> CGFloat {
+        switch nearest(columns) {
+        case 3: return 400
+        case 4: return 320
+        case 5: return 240
+        case 7: return 160
+        default: return 120
+        }
+    }
+
+    static func folderIconSize(for columns: Int) -> CGFloat {
+        switch nearest(columns) {
+        case 3: return 36
+        case 4: return 32
+        case 5: return 26
+        case 7: return 18
+        default: return 14
+        }
+    }
+
+    static func showsFolderName(_ columns: Int) -> Bool {
+        nearest(columns) <= 5
+    }
+
+    static func badgeSize(for columns: Int) -> CGFloat {
+        nearest(columns) >= 7 ? 16 : 22
+    }
+}
+
+// MARK: - 全螢幕下滑關閉（純邏輯可單測）
+
+enum FullScreenDismiss {
+    /// 下滑距離超過這個值就關閉（點）
+    static let distanceThreshold: CGFloat = 140
+    /// 預測終點夠遠，且已有基本位移，視為快掃關閉
+    static let predictedThreshold: CGFloat = 280
+    static let minimumFlickTranslation: CGFloat = 40
+    static let fadeDistance: CGFloat = 320
+
+    /// 只認向下滑；向上或水平為主時不關閉
+    static func shouldDismiss(translationY: CGFloat, predictedEndY: CGFloat, translationX: CGFloat = 0) -> Bool {
+        guard translationY > 0 else { return false }
+        if abs(translationX) > translationY && translationY < distanceThreshold {
+            return false
+        }
+        if translationY >= distanceThreshold { return true }
+        if predictedEndY >= predictedThreshold && translationY >= minimumFlickTranslation { return true }
+        return false
+    }
+
+    static func backgroundOpacity(translationY: CGFloat, fadeDistance: CGFloat = fadeDistance) -> Double {
+        let y = max(translationY, 0)
+        return Double(max(0, 1 - y / fadeDistance))
+    }
+}
+
+// MARK: - 照片搜尋（中繼資料版，純邏輯可單測）
+
+struct PhotoSearchRecord: Equatable {
+    let url: URL
+    let fileName: String
+    let folderPath: String
+    let captureDate: Date?
+    let importDate: Date?
+    let cameraMake: String?
+    let cameraModel: String?
+}
+
+enum PhotoSearch {
+    /// 把 EXIF 常見的「yyyy:MM:dd HH:mm:ss」轉成日期
+    static func parseEXIFDate(_ raw: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        if let date = formatter.date(from: raw) { return date }
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.date(from: raw)
+    }
+
+    /// 可供比對的日期字串，例如 2026、2026年、12月、2026-12、2026年12月、2026-12-04
+    static func dateTokens(for date: Date, calendar: Calendar = Calendar(identifier: .gregorian), timeZone: TimeZone = .current) -> [String] {
+        var cal = calendar
+        cal.timeZone = timeZone
+        let y = cal.component(.year, from: date)
+        let m = cal.component(.month, from: date)
+        let d = cal.component(.day, from: date)
+        let mm = String(format: "%02d", m)
+        let dd = String(format: "%02d", d)
+        return [
+            "\(y)",
+            "\(y)年",
+            "\(m)月",
+            "\(y)-\(mm)",
+            "\(y)年\(m)月",
+            "\(y)-\(mm)-\(dd)",
+            "\(y)年\(m)月\(d)日"
+        ]
+    }
+
+    /// 去掉空白，並把 2026/12、2026.12 正規成 2026-12
+    static func canonicalDateQuery(_ raw: String) -> String {
+        var q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        q = q.replacingOccurrences(of: " ", with: "")
+        q = q.replacingOccurrences(of: "/", with: "-")
+        q = q.replacingOccurrences(of: ".", with: "-")
+        return q
+    }
+
+    static func matchesDateQuery(_ query: String, dates: [Date], calendar: Calendar = Calendar(identifier: .gregorian), timeZone: TimeZone = .current) -> Bool {
+        let q = canonicalDateQuery(query)
+        guard !q.isEmpty else { return false }
+        for date in dates {
+            let tokens = dateTokens(for: date, calendar: calendar, timeZone: timeZone)
+            if tokens.contains(where: { $0.caseInsensitiveCompare(q) == .orderedSame }) {
+                return true
+            }
+            if tokens.contains(where: { $0.hasPrefix(q + "-") }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func textHaystacks(for record: PhotoSearchRecord) -> [String] {
+        var items = [record.fileName, record.folderPath]
+        items.append(contentsOf: record.folderPath.components(separatedBy: " / "))
+        if let make = record.cameraMake, !make.isEmpty { items.append(make) }
+        if let model = record.cameraModel, !model.isEmpty { items.append(model) }
+        if let make = record.cameraMake, let model = record.cameraModel, !make.isEmpty, !model.isEmpty {
+            items.append(make + " " + model)
+        }
+        return items
+    }
+
+    static func matches(_ record: PhotoSearchRecord, query: String, calendar: Calendar = Calendar(identifier: .gregorian), timeZone: TimeZone = .current) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return false }
+        if textHaystacks(for: record).contains(where: { $0.localizedStandardContains(q) }) {
+            return true
+        }
+        var dates: [Date] = []
+        if let capture = record.captureDate { dates.append(capture) }
+        if let imported = record.importDate { dates.append(imported) }
+        return matchesDateQuery(q, dates: dates, calendar: calendar, timeZone: timeZone)
+    }
+}
+
 // MARK: - 保險庫檔案系統層（資料夾 = 實體子目錄，無額外中繼資料檔）
 //
 // 向後相容說明：
@@ -267,8 +445,12 @@ enum VaultStore {
 
     static func evictThumbnail(for url: URL) {
         cachedThumbnailKeys.remove(url.path)
+        evictSearchMeta(for: url)
         #if canImport(UIKit)
-        thumbnailCache.removeObject(forKey: url.path as NSString)
+        thumbnailCache.removeObject(forKey: url.path as NSString) // 相容舊的未分尺寸鍵
+        for size in thumbnailPixelSizes {
+            thumbnailCache.removeObject(forKey: thumbnailCacheKey(url, maxPixel: size))
+        }
         #endif
     }
 
@@ -278,16 +460,128 @@ enum VaultStore {
         }
     }
 
+    // MARK: 搜尋中繼資料快取
+
+    private struct SearchMetaCacheEntry {
+        var fileSize: Int
+        var modificationDate: Date
+        var captureDate: Date?
+        var cameraMake: String?
+        var cameraModel: String?
+    }
+
+    private static var searchMetaCache: [String: SearchMetaCacheEntry] = [:]
+    private static let searchMetaLock = NSLock()
+
+    static func evictSearchMeta(for url: URL) {
+        searchMetaLock.lock()
+        searchMetaCache.removeValue(forKey: url.path)
+        searchMetaLock.unlock()
+    }
+
+    static func readEXIF(from url: URL) -> (date: Date?, make: String?, model: String?) {
+        #if canImport(ImageIO)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return (nil, nil, nil)
+        }
+        var date: Date?
+        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            let raw = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+                ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String)
+            if let raw = raw {
+                date = PhotoSearch.parseEXIFDate(raw)
+            }
+        }
+        var make: String?
+        var model: String?
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            if date == nil, let raw = tiff[kCGImagePropertyTIFFDateTime] as? String {
+                date = PhotoSearch.parseEXIFDate(raw)
+            }
+            make = (tiff[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            model = (tiff[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return (date, make, model)
+        #else
+        return (nil, nil, nil)
+        #endif
+    }
+
+    static func searchRecord(for url: URL) -> PhotoSearchRecord {
+        let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey])
+        let importDate = values?.creationDate ?? values?.contentModificationDate
+        let size = values?.fileSize ?? -1
+        let mtime = values?.contentModificationDate ?? importDate ?? .distantPast
+
+        var capture: Date?
+        var make: String?
+        var model: String?
+        var usedCache = false
+        searchMetaLock.lock()
+        if let cached = searchMetaCache[url.path], cached.fileSize == size, cached.modificationDate == mtime {
+            capture = cached.captureDate
+            make = cached.cameraMake
+            model = cached.cameraModel
+            usedCache = true
+        }
+        searchMetaLock.unlock()
+
+        if !usedCache {
+            let exif = readEXIF(from: url)
+            capture = exif.date
+            make = exif.make
+            model = exif.model
+            searchMetaLock.lock()
+            searchMetaCache[url.path] = SearchMetaCacheEntry(
+                fileSize: size,
+                modificationDate: mtime,
+                captureDate: capture,
+                cameraMake: make,
+                cameraModel: model
+            )
+            searchMetaLock.unlock()
+        }
+
+        return PhotoSearchRecord(
+            url: url,
+            fileName: url.lastPathComponent,
+            folderPath: displayPath(of: url.deletingLastPathComponent()),
+            captureDate: capture,
+            importDate: importDate,
+            cameraMake: make,
+            cameraModel: model
+        )
+    }
+
+    static func searchPhotos(query: String) -> [PhotoSearchRecord] {
+        let entries = list(in: rootURL)
+        let photos = photoURLs(under: entries.photos + entries.folders)
+        return photos
+            .map { searchRecord(for: $0) }
+            .filter { PhotoSearch.matches($0, query: query) }
+            .sorted { lhs, rhs in
+                let left = lhs.captureDate ?? lhs.importDate ?? .distantPast
+                let right = rhs.captureDate ?? rhs.importDate ?? .distantPast
+                return left > right
+            }
+    }
+
     // MARK: 匯入與縮圖
 
     /// 將原始影像資料轉成 JPEG 存入指定資料夾。autoreleasepool 讓大量匯入時每張圖的暫存記憶體即時釋放。
+    /// 優先用 ImageIO 寫入，盡量保留 EXIF（拍攝日期、相機型號）。失敗則退回 UIImage 重編碼（會失去 EXIF）。
+    /// 檔名仍用 UUID，以保持與 Build 1 相同的儲存方式、避免原檔名衝突。
     static func saveJPEG(from rawData: Data, into directory: URL) -> Bool {
         autoreleasepool {
+            let fileURL = directory.appendingPathComponent("\(UUID().uuidString).jpg")
+            if saveJPEGPreservingMetadata(rawData, to: fileURL) {
+                return true
+            }
             guard let image = UIImage(data: rawData),
                   let jpegData = image.jpegData(compressionQuality: 0.9) else {
                 return false
             }
-            let fileURL = directory.appendingPathComponent("\(UUID().uuidString).jpg")
             do {
                 try jpegData.write(to: fileURL, options: [.atomic])
                 return true
@@ -297,15 +591,37 @@ enum VaultStore {
         }
     }
 
+    private static func saveJPEGPreservingMetadata(_ rawData: Data, to fileURL: URL) -> Bool {
+        #if canImport(ImageIO)
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let destination = CGImageDestinationCreateWithURL(fileURL as CFURL, "public.jpeg" as CFString, 1, nil) else {
+            return false
+        }
+        var props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        props[kCGImageDestinationLossyCompressionQuality] = 0.9
+        CGImageDestinationAddImage(destination, cgImage, props as CFDictionary)
+        return CGImageDestinationFinalize(destination)
+        #else
+        return false
+        #endif
+    }
+
     private static let thumbnailCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 400
+        cache.countLimit = 800
         return cache
     }()
 
+    static let thumbnailPixelSizes: [CGFloat] = [120, 160, 240, 320, 400]
+
+    static func thumbnailCacheKey(_ url: URL, maxPixel: CGFloat) -> NSString {
+        "\(url.path)#\(Int(maxPixel))" as NSString
+    }
+
     /// 以 ImageIO 直接解出縮圖，避免格狀列表把每張原圖整張載入記憶體
     static func thumbnail(for url: URL, maxPixel: CGFloat = 320) -> UIImage? {
-        let key = url.path as NSString
+        let key = thumbnailCacheKey(url, maxPixel: maxPixel)
         if let cached = thumbnailCache.object(forKey: key) { return cached }
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else { return nil }
@@ -326,10 +642,17 @@ enum VaultStore {
 // MARK: - 根畫面
 
 struct ContentView: View {
+    @State private var searchText = ""
+
     var body: some View {
         NavigationStack {
-            VaultFolderView(folderURL: VaultStore.rootURL, isRoot: true)
+            VaultFolderView(folderURL: VaultStore.rootURL, isRoot: true, searchText: $searchText)
         }
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "搜尋檔名、資料夾或日期"
+        )
     }
 }
 
@@ -338,6 +661,7 @@ struct ContentView: View {
 struct VaultFolderView: View {
     let folderURL: URL
     let isRoot: Bool
+    @Binding var searchText: String
 
     @State private var folders: [URL] = []
     @State private var photos: [URL] = []
@@ -363,16 +687,64 @@ struct VaultFolderView: View {
     @State private var photoToDelete: URL?
     @State private var message: String?
 
-    private let columns = [
-        GridItem(.adaptive(minimum: 100), spacing: 4)
-    ]
+    /// 與系統「照片」類似，所有資料夾共用同一密度，關掉 App 後也會記住
+    @AppStorage("vaultGridColumns") private var storedColumns = GridDensity.defaultColumns
+    @State private var isPinching = false
+    @State private var pinchStartColumns = GridDensity.defaultColumns
+
+    @State private var searchResults: [PhotoSearchRecord] = []
+    @State private var isSearchRunning = false
+    @State private var searchTask: Task<Void, Never>?
+
+    private var resolvedColumns: Int { GridDensity.nearest(storedColumns) }
+
+    private var gridSpacing: CGFloat { GridDensity.spacing(for: resolvedColumns) }
+
+    private var gridColumns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: gridSpacing), count: resolvedColumns)
+    }
+
+    private var thumbnailMaxPixel: CGFloat { GridDensity.thumbnailMaxPixel(for: resolvedColumns) }
+
+    private var pinchGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                if !isPinching {
+                    pinchStartColumns = resolvedColumns
+                    isPinching = true
+                }
+                let next = GridDensity.columnCount(from: pinchStartColumns, magnification: value)
+                if next != storedColumns {
+                    storedColumns = next
+                }
+            }
+            .onEnded { value in
+                let next = GridDensity.columnCount(from: pinchStartColumns, magnification: value)
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    storedColumns = next
+                }
+                isPinching = false
+            }
+    }
 
     private var title: String {
+        if isSearchActive {
+            if isSearchRunning && searchResults.isEmpty {
+                return "搜尋中…"
+            }
+            return "\(searchResults.count) 張結果"
+        }
         if isSelecting {
             return "已選 \(selection.count) 項"
         }
         return isRoot ? appDisplayName : folderURL.lastPathComponent
     }
+
+    private var activeSearchQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearchActive: Bool { !activeSearchQuery.isEmpty }
 
     private var allItems: [URL] { folders + photos }
 
@@ -447,14 +819,22 @@ struct VaultFolderView: View {
             } message: {
                 Text("刪除後無法復原。")
             }
-            .onAppear { reload() }
+            .onChange(of: searchText) { _ in
+                scheduleSearch()
+            }
+            .onAppear {
+                reload()
+                if isSearchActive { scheduleSearch() }
+            }
     }
 
     // MARK: 畫面內容
 
     @ViewBuilder
     private var content: some View {
-        if folders.isEmpty && photos.isEmpty {
+        if isSearchActive {
+            searchResultsContent
+        } else if folders.isEmpty && photos.isEmpty {
             emptyState
         } else {
             ScrollView {
@@ -464,7 +844,7 @@ struct VaultFolderView: View {
                         .foregroundColor(.secondary)
                         .padding(.top, 8)
                 }
-                LazyVGrid(columns: columns, spacing: 4) {
+                LazyVGrid(columns: gridColumns, spacing: gridSpacing) {
                     ForEach(folders, id: \.self) { folder in
                         folderCell(folder)
                     }
@@ -472,7 +852,63 @@ struct VaultFolderView: View {
                         photoCell(photo)
                     }
                 }
-                .padding(4)
+                .padding(gridSpacing)
+                .animation(.easeInOut(duration: 0.22), value: resolvedColumns)
+            }
+            .simultaneousGesture(pinchGesture)
+        }
+    }
+
+    @ViewBuilder
+    private var searchResultsContent: some View {
+        if isSearchRunning && searchResults.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在搜尋保險庫…")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
+        } else if searchResults.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 40))
+                    .foregroundColor(.secondary)
+                Text("找不到符合「\(activeSearchQuery)」的照片")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text("目前可搜檔名、資料夾名稱、拍攝或匯入日期（例如 2026、12月、2026-12），以及相機型號。尚不支援依照片內容搜尋，因此「鬆餅」只有檔名或資料夾名稱含這幾個字時才找得到。")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
+        } else {
+            ScrollView {
+                LazyVGrid(columns: gridColumns, spacing: gridSpacing) {
+                    ForEach(searchResults, id: \.url) { record in
+                        searchPhotoCell(record)
+                    }
+                }
+                .padding(gridSpacing)
+                .animation(.easeInOut(duration: 0.22), value: resolvedColumns)
+            }
+            .simultaneousGesture(pinchGesture)
+        }
+    }
+
+    @ViewBuilder
+    private func searchPhotoCell(_ record: PhotoSearchRecord) -> some View {
+        Button {
+            fullScreenPhoto = PhotoRef(url: record.url)
+        } label: {
+            ThumbnailView(url: record.url, maxPixel: thumbnailMaxPixel)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(role: .destructive) {
+                photoToDelete = record.url
+            } label: {
+                Label("刪除", systemImage: "trash")
             }
         }
     }
@@ -498,15 +934,15 @@ struct VaultFolderView: View {
             Button {
                 toggleSelection(folder)
             } label: {
-                FolderTile(name: folder.lastPathComponent)
-                    .overlay(alignment: .topTrailing) { SelectionBadge(isSelected: selection.contains(folder)) }
+                FolderTile(name: folder.lastPathComponent, columns: resolvedColumns)
+                    .overlay(alignment: .topTrailing) { SelectionBadge(isSelected: selection.contains(folder), columns: resolvedColumns) }
             }
             .buttonStyle(.plain)
         } else {
             NavigationLink {
-                VaultFolderView(folderURL: folder, isRoot: false)
+                VaultFolderView(folderURL: folder, isRoot: false, searchText: $searchText)
             } label: {
-                FolderTile(name: folder.lastPathComponent)
+                FolderTile(name: folder.lastPathComponent, columns: resolvedColumns)
             }
             .buttonStyle(.plain)
             .contextMenu {
@@ -540,10 +976,10 @@ struct VaultFolderView: View {
                 fullScreenPhoto = PhotoRef(url: photo)
             }
         } label: {
-            ThumbnailView(url: photo)
+            ThumbnailView(url: photo, maxPixel: thumbnailMaxPixel)
                 .overlay(alignment: .topTrailing) {
                     if isSelecting {
-                        SelectionBadge(isSelected: selection.contains(photo))
+                        SelectionBadge(isSelected: selection.contains(photo), columns: resolvedColumns)
                     }
                 }
         }
@@ -576,7 +1012,7 @@ struct VaultFolderView: View {
                 Button("完成") { exitSelection() }
             } else {
                 Button("選取") { enterSelection() }
-                    .disabled(allItems.isEmpty || isImporting)
+                    .disabled(allItems.isEmpty || isImporting || isSearchActive)
                 PhotosPicker(
                     selection: $selectedItems,
                     maxSelectionCount: nil, // nil = 不限張數（Build 1 為 10 張）
@@ -690,6 +1126,28 @@ struct VaultFolderView: View {
         folders = entries.folders
         photos = entries.photos
         selection = selection.intersection(Set(entries.folders + entries.photos))
+        if isSearchActive { scheduleSearch() }
+    }
+
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        let query = activeSearchQuery
+        guard !query.isEmpty else {
+            searchResults = []
+            isSearchRunning = false
+            return
+        }
+        isSearchRunning = true
+        searchTask = Task {
+            let found = await Task.detached(priority: .utility) {
+                VaultStore.searchPhotos(query: query)
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                searchResults = found
+                isSearchRunning = false
+            }
+        }
     }
 
     private func toggleSelection(_ url: URL) {
@@ -832,6 +1290,7 @@ struct PhotoRef: Identifiable {
 
 struct ThumbnailView: View {
     let url: URL
+    var maxPixel: CGFloat = 320
     @State private var image: UIImage?
 
     var body: some View {
@@ -846,10 +1305,11 @@ struct ThumbnailView: View {
             }
             .clipped()
             .contentShape(Rectangle())
-            .task(id: url) {
+            .task(id: "\(url.path)-\(Int(maxPixel))") {
                 let target = url
+                let size = maxPixel
                 image = await Task.detached(priority: .utility) {
-                    VaultStore.thumbnail(for: target)
+                    VaultStore.thumbnail(for: target, maxPixel: size)
                 }.value
             }
     }
@@ -857,37 +1317,44 @@ struct ThumbnailView: View {
 
 struct FolderTile: View {
     let name: String
+    var columns: Int = GridDensity.defaultColumns
 
     var body: some View {
+        let iconSize = GridDensity.folderIconSize(for: columns)
+        let showName = GridDensity.showsFolderName(columns)
         Color.accentColor.opacity(0.12)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                VStack(spacing: 6) {
+                VStack(spacing: columns >= 7 ? 2 : 6) {
                     Image(systemName: "folder.fill")
-                        .font(.system(size: 36))
+                        .font(.system(size: iconSize))
                         .foregroundColor(.accentColor)
-                    Text(name)
-                        .font(.caption)
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 6)
+                    if showName {
+                        Text(name)
+                            .font(columns >= 5 ? .caption2 : .caption)
+                            .foregroundColor(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 4)
+                    }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: columns >= 7 ? 4 : 8))
             .contentShape(Rectangle())
     }
 }
 
 struct SelectionBadge: View {
     let isSelected: Bool
+    var columns: Int = GridDensity.defaultColumns
 
     var body: some View {
+        let size = GridDensity.badgeSize(for: columns)
         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-            .font(.system(size: 22))
+            .font(.system(size: size))
             .foregroundColor(isSelected ? .accentColor : .white)
             .background(Circle().fill(Color.black.opacity(isSelected ? 0 : 0.25)))
-            .padding(6)
+            .padding(columns >= 7 ? 3 : 6)
     }
 }
 
@@ -953,16 +1420,25 @@ struct FullScreenPhotoView: View {
     let onDelete: () -> Void
 
     @State private var showDeleteConfirm = false
+    @State private var dragOffset: CGSize = .zero
+
+    private var dragOpacity: Double {
+        FullScreenDismiss.backgroundOpacity(translationY: dragOffset.height)
+    }
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.black
+                .opacity(dragOpacity)
+                .ignoresSafeArea()
 
             if let uiImage = UIImage(contentsOfFile: photoURL.path) {
                 Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .offset(dragOffset)
+                    .gesture(dismissDrag)
             }
 
             VStack {
@@ -989,6 +1465,8 @@ struct FullScreenPhotoView: View {
                 }
                 Spacer()
             }
+            .opacity(dragOpacity)
+            .allowsHitTesting(dragOffset == .zero)
         }
         .alert("刪除這張照片？", isPresented: $showDeleteConfirm) {
             Button("刪除", role: .destructive, action: onDelete)
@@ -996,5 +1474,27 @@ struct FullScreenPhotoView: View {
         } message: {
             Text("刪除後無法復原。")
         }
+    }
+
+    private var dismissDrag: some Gesture {
+        DragGesture()
+            .onChanged { value in
+                guard !showDeleteConfirm else { return }
+                dragOffset = value.translation
+            }
+            .onEnded { value in
+                let shouldClose = FullScreenDismiss.shouldDismiss(
+                    translationY: value.translation.height,
+                    predictedEndY: value.predictedEndTranslation.height,
+                    translationX: value.translation.width
+                )
+                if shouldClose {
+                    onDismiss()
+                } else {
+                    withAnimation(.interactiveSpring()) {
+                        dragOffset = .zero
+                    }
+                }
+            }
     }
 }

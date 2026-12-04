@@ -7,6 +7,8 @@ workflows:
       app_store_connect: codemagic_asc
     environment:
       xcode: latest
+      groups:
+        - ios_signing   # holds secure CERTIFICATE_PRIVATE_KEY_B64 (fixed distribution cert key)
       vars:
         BUNDLE_ID: com.kunhua.KunPhotoVault
         APP_STORE_APPLE_ID: 6842740520
@@ -24,7 +26,18 @@ workflows:
         script: |
           set -e
           keychain initialize
-          openssl genrsa -out /tmp/ios_dist_cert.key 2048
+          # Use the fixed distribution-certificate private key stored in Codemagic
+          # (secure var CERTIFICATE_PRIVATE_KEY_B64, group ios_signing).
+          # Never generate a temporary key: Apple allows only 2 distribution certs.
+          if [ -z "$CERTIFICATE_PRIVATE_KEY_B64" ]; then
+            echo "CERTIFICATE_PRIVATE_KEY_B64 is missing (group ios_signing). Refusing to create a new certificate." >&2
+            exit 1
+          fi
+          printf '%s' "$CERTIFICATE_PRIVATE_KEY_B64" | tr -d ' \r\n' | base64 --decode > /tmp/ios_dist_cert.key
+          if ! grep -q "BEGIN" /tmp/ios_dist_cert.key; then
+            base64 --decode -i /tmp/ios_dist_cert.key > /tmp/ios_dist_cert.key2 && mv /tmp/ios_dist_cert.key2 /tmp/ios_dist_cert.key
+          fi
+          openssl rsa -in /tmp/ios_dist_cert.key -check -noout
           app-store-connect fetch-signing-files "$BUNDLE_ID" \
             --type IOS_APP_STORE \
             --create \
@@ -52,6 +65,8 @@ workflows:
     publishing:
       app_store_connect:
         auth: integration
-        # TestFlight only. Never submit to App Store review.
-        submit_to_testflight: true
+        # Upload only: the build becomes available to internal testers automatically.
+        # submit_to_testflight would request external TestFlight beta review - keep it false.
+        # Never submit to App Store review.
+        submit_to_testflight: false
         submit_to_app_store: false
