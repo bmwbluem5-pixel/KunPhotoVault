@@ -222,19 +222,18 @@ struct VaultFolderNode: Identifiable {
 }
 
 enum VaultStore {
-    /// 照片：1.0 匯入的都是 jpg；1.1 起保存原始 HEIC／HEIF／JPEG／PNG
-    static let photoExtensions: Set<String> = ["jpg", "jpeg", "heic", "heif", "png"]
-    /// 影片：保存原始 mov／mp4／m4v
-    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+    // 格式定義在 VaultShared.swift（主 App 與 Share Extension 共用）
+    static var photoExtensions: Set<String> { VaultFormats.photoExtensions }
+    static var videoExtensions: Set<String> { VaultFormats.videoExtensions }
     /// 照片牆、搜尋、移動、刪除、統計都以這個集合為準（照片＋影片）
-    static let mediaExtensions: Set<String> = photoExtensions.union(videoExtensions)
+    static var mediaExtensions: Set<String> { VaultFormats.mediaExtensions }
 
     static func isMediaFile(_ url: URL) -> Bool {
-        mediaExtensions.contains(url.pathExtension.lowercased())
+        VaultFormats.isMediaFile(url)
     }
 
     static func isVideo(_ url: URL) -> Bool {
-        videoExtensions.contains(url.pathExtension.lowercased())
+        VaultFormats.isVideo(url)
     }
 
     /// 根資料夾：Documents/VaultPhotos（與 Build 1 相同路徑）
@@ -613,63 +612,18 @@ enum VaultStore {
 
     // MARK: 匯入與縮圖
 
-    /// 影像格式（UTType identifier）對應副檔名。只有這四種會「原檔照存」。
-    static func originalImageExtension(forTypeIdentifier identifier: String) -> String? {
-        guard let type = UTType(identifier) else { return nil }
-        if type.conforms(to: .heic) { return "heic" }
-        if type.conforms(to: .heif) { return "heif" }
-        if type.conforms(to: .jpeg) { return "jpg" }
-        if type.conforms(to: .png) { return "png" }
-        return nil
-    }
-
     /// 1.1：把相簿給的原始影像位元組「原封不動」存進保險庫，不再重新壓縮，EXIF／拍攝資訊完整保留。
     /// 用 ImageIO 讀出實際格式（HEIC／HEIF／JPEG／PNG）決定副檔名；檔名仍是 UUID，與 1.0 相同。
-    /// 其他少見格式（GIF、TIFF、RAW 等）照片牆無法列出，才退回轉成 JPEG（盡量保留中繼資料）。
+    /// 其他少見格式（GIF、TIFF、RAW 等）照片牆無法列出，才退回轉成 JPEG（保留中繼資料）。
     static func saveOriginalImage(from rawData: Data, into directory: URL) -> Bool {
         autoreleasepool {
-            guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-                  CGImageSourceGetCount(source) > 0,
-                  let sourceType = CGImageSourceGetType(source) else {
-                return false
-            }
-            let typeIdentifier = sourceType as String
-            if let ext = originalImageExtension(forTypeIdentifier: typeIdentifier) {
-                let fileURL = directory.appendingPathComponent("\(UUID().uuidString).\(ext)")
-                do {
-                    try rawData.write(to: fileURL, options: [.atomic])
-                    return true
-                } catch {
-                    return false
-                }
-            }
-            return saveFallbackJPEG(source: source, into: directory)
+            guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else { return false }
+            return VaultFormats.storeOriginalImage(source: source, originalData: rawData, originalFile: nil, into: directory) != nil
         }
     }
 
-    /// 僅供不支援格式使用：轉成 JPEG（保留原本的中繼資料字典）
-    private static func saveFallbackJPEG(source: CGImageSource, into directory: URL) -> Bool {
-        let fileURL = directory.appendingPathComponent("\(UUID().uuidString).jpg")
-        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
-              let destination = CGImageDestinationCreateWithURL(fileURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
-            return false
-        }
-        var props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
-        props[kCGImageDestinationLossyCompressionQuality] = 0.9
-        CGImageDestinationAddImage(destination, cgImage, props as CFDictionary)
-        return CGImageDestinationFinalize(destination)
-    }
-
-    /// 影片副檔名：保留 mov／mp4／m4v，其他依 UTType 判斷，最後退回 mov
     static func videoExtension(for fileURL: URL) -> String {
-        let ext = fileURL.pathExtension.lowercased()
-        if videoExtensions.contains(ext) { return ext }
-        if let type = UTType(filenameExtension: ext) {
-            if type.conforms(to: .mpeg4Movie) { return "mp4" }
-            if type.conforms(to: .appleProtectedMPEG4Video) { return "m4v" }
-            if let m4v = UTType("com.apple.m4v-video"), type.conforms(to: m4v) { return "m4v" }
-        }
-        return "mov"
+        VaultFormats.videoExtension(for: fileURL)
     }
 
     /// 把匯入時暫存的影片檔「移動」進保險庫（同一個 App 容器內是改名，不會再複製一次，也不會整包讀進記憶體）
@@ -808,8 +762,16 @@ struct VaultVideoFile: Transferable {
 
 // MARK: - 根畫面
 
+extension Notification.Name {
+    /// 保險庫內容在畫面之外被改變（例如從「分享」收件匣搬入），各資料夾畫面重新整理
+    static let vaultContentsDidChange = Notification.Name("vaultContentsDidChange")
+}
+
 struct ContentView: View {
     @State private var searchText = ""
+    @State private var shareInboxMessage: String?
+    @State private var isDrainingInbox = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -820,6 +782,36 @@ struct ContentView: View {
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: "搜尋檔名、資料夾或日期"
         )
+        .onAppear { importShareInbox() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { importShareInbox() }
+        }
+        .alert("已從分享存入", isPresented: shareInboxBinding) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(shareInboxMessage ?? "")
+        }
+    }
+
+    private var shareInboxBinding: Binding<Bool> {
+        Binding(get: { shareInboxMessage != nil }, set: { if !$0 { shareInboxMessage = nil } })
+    }
+
+    /// 把 Share Extension 存進 App Group 收件匣的照片／影片搬到保險庫根目錄
+    private func importShareInbox() {
+        // 啟動時 onAppear 與 scenePhase 可能同時觸發，只跑一次
+        guard !isDrainingInbox else { return }
+        isDrainingInbox = true
+        Task { @MainActor in
+            let root = VaultStore.rootURL
+            let moved = await Task.detached(priority: .utility) {
+                ShareInbox.drain(into: root)
+            }.value
+            isDrainingInbox = false
+            guard moved > 0 else { return }
+            NotificationCenter.default.post(name: .vaultContentsDidChange, object: nil)
+            shareInboxMessage = "從「照片」分享的 \(moved) 個項目已存入「\(appDisplayName)」最上層。"
+        }
     }
 }
 
@@ -939,7 +931,7 @@ struct VaultFolderView: View {
                     items: photo.items,
                     startURL: photo.startURL,
                     onDismiss: { fullScreenPhoto = nil },
-                    onDelete: { url in deletePhoto(url, dismissFullScreen: true) }
+                    onDelete: { url in deletePhoto(url) } // 全螢幕會自己切到下一張
                 )
             }
             .sheet(isPresented: $showMoveSheet) {
@@ -993,6 +985,9 @@ struct VaultFolderView: View {
             .onAppear {
                 reload()
                 if isSearchActive { scheduleSearch() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .vaultContentsDidChange)) { _ in
+                reload()
             }
     }
 
@@ -1222,6 +1217,11 @@ struct VaultFolderView: View {
 
             Spacer()
 
+            selectionShareButton
+                .disabled(selectedShareURLs.isEmpty)
+
+            Spacer()
+
             Button(role: .destructive) {
                 showBatchDelete = true
             } label: {
@@ -1232,6 +1232,40 @@ struct VaultFolderView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .background(.bar)
+    }
+
+    /// 要分享的檔案：照片牆順序的已選照片／影片，加上已選資料夾裡（含子資料夾）的所有照片／影片
+    private var selectedShareURLs: [URL] {
+        let direct = photos.filter { selection.contains($0) }
+        let nested = VaultStore.photoURLs(under: folders.filter { selection.contains($0) })
+        return direct + nested
+    }
+
+    @ViewBuilder
+    private var selectionShareButton: some View {
+        let urls = selectedShareURLs
+        if urls.contains(where: { VaultFormats.isHEIF($0) }) {
+            Menu {
+                Button {
+                    VaultShare.share(urls, convertHEIFToJPEG: false)
+                } label: {
+                    Label("分享原始檔", systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    VaultShare.share(urls, convertHEIFToJPEG: true)
+                } label: {
+                    Label("HEIC 轉成 JPEG 再分享", systemImage: "photo")
+                }
+            } label: {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+        } else {
+            Button {
+                VaultShare.share(urls, convertHEIFToJPEG: false)
+            } label: {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+        }
     }
 
     // MARK: Binding 輔助
@@ -1643,19 +1677,21 @@ struct MoveDestinationView: View {
     }
 }
 
-// MARK: - 全螢幕檢視（照片＋影片混合，可左右滑動切換，下滑關閉）
+// MARK: - 全螢幕檢視（照片＋影片混合，可左右滑動切換、捏合縮放、分享，下滑關閉）
 
 struct FullScreenMediaPager: View {
-    let items: [URL]
     let onDismiss: () -> Void
     let onDelete: (URL) -> Void
 
+    /// 本機副本：刪除後直接切到下一張，不用關掉全螢幕
+    @State private var items: [URL]
     @State private var currentURL: URL
     @State private var showDeleteConfirm = false
     @State private var dragOffset: CGSize = .zero
+    @State private var isZoomed = false
 
     init(items: [URL], startURL: URL, onDismiss: @escaping () -> Void, onDelete: @escaping (URL) -> Void) {
-        self.items = items.contains(startURL) ? items : [startURL]
+        _items = State(initialValue: items.contains(startURL) ? items : [startURL])
         self.onDismiss = onDismiss
         self.onDelete = onDelete
         _currentURL = State(initialValue: startURL)
@@ -1678,6 +1714,7 @@ struct FullScreenMediaPager: View {
                 .opacity(dragOpacity)
                 .ignoresSafeArea()
 
+            // 照片與影片依照片牆（或搜尋結果）的順序排成同一串，左右滑動切換
             TabView(selection: $currentURL) {
                 ForEach(Array(items.enumerated()), id: \.element) { index, url in
                     page(for: url, index: index, currentIndex: currentIndex)
@@ -1687,59 +1724,114 @@ struct FullScreenMediaPager: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea()
             .offset(y: dragOffset.height)
-            .simultaneousGesture(dismissDrag)
 
-            VStack {
-                HStack {
-                    Button(action: onDismiss) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundColor(.white.opacity(0.9))
-                            .padding()
-                    }
-                    .accessibilityLabel("關閉")
-
-                    Spacer()
-
-                    if items.count > 1 {
-                        Text("\(currentIndex + 1) / \(items.count)")
-                            .font(.footnote.monospacedDigit())
-                            .foregroundColor(.white.opacity(0.85))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(Color.black.opacity(0.35)))
-                    }
-
-                    Spacer()
-
-                    Button {
-                        showDeleteConfirm = true
-                    } label: {
-                        Image(systemName: "trash.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundColor(.white.opacity(0.9))
-                            .padding()
-                    }
-                    .accessibilityLabel("刪除")
-                }
-                Spacer()
-            }
-            .opacity(dragOpacity)
-            .allowsHitTesting(dragOffset == .zero)
+            topBar(currentIndex: currentIndex)
+                .opacity(dragOpacity)
+                .allowsHitTesting(dragOffset == .zero)
         }
         .alert(deleteTitle, isPresented: $showDeleteConfirm) {
-            Button("刪除", role: .destructive) { onDelete(currentURL) }
+            Button("刪除", role: .destructive) { deleteCurrent() }
             Button("取消", role: .cancel) {}
         } message: {
             Text("刪除後無法復原。")
         }
         .onChange(of: currentURL) { _ in
             dragOffset = .zero
+            isZoomed = false
         }
         .onDisappear {
             // 讓其他 App（例如音樂）在離開全螢幕後可以恢復播放
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
+    }
+
+    private func topBar(currentIndex: Int) -> some View {
+        VStack {
+            HStack(spacing: 0) {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundColor(.white.opacity(0.9))
+                        .padding()
+                }
+                .accessibilityLabel("關閉")
+
+                Spacer()
+
+                if items.count > 1 {
+                    Text("\(currentIndex + 1) / \(items.count)")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.black.opacity(0.35)))
+                }
+
+                Spacer()
+
+                shareButton
+
+                Button {
+                    showDeleteConfirm = true
+                } label: {
+                    Image(systemName: "trash.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundColor(.white.opacity(0.9))
+                        .padding()
+                }
+                .accessibilityLabel("刪除")
+            }
+            Spacer()
+        }
+    }
+
+    /// 分享原始檔；HEIC／HEIF 另外提供「轉成 JPEG 分享」給不支援 HEIC 的 App
+    @ViewBuilder
+    private var shareButton: some View {
+        let url = currentURL
+        let label = Image(systemName: "square.and.arrow.up.circle.fill")
+            .font(.system(size: 30))
+            .foregroundColor(.white.opacity(0.9))
+            .padding(.vertical)
+            .padding(.horizontal, 4)
+        if VaultFormats.isHEIF(url) {
+            Menu {
+                Button {
+                    VaultShare.share([url], convertHEIFToJPEG: false)
+                } label: {
+                    Label("分享原始檔（HEIC）", systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    VaultShare.share([url], convertHEIFToJPEG: true)
+                } label: {
+                    Label("轉成 JPEG 分享（相容性較高）", systemImage: "photo")
+                }
+            } label: {
+                label
+            }
+            .accessibilityLabel("分享")
+        } else {
+            Button {
+                VaultShare.share([url], convertHEIFToJPEG: false)
+            } label: {
+                label
+            }
+            .accessibilityLabel("分享")
+        }
+    }
+
+    private func deleteCurrent() {
+        let url = currentURL
+        guard let index = items.firstIndex(of: url) else { return }
+        onDelete(url)
+        var remaining = items
+        remaining.remove(at: index)
+        if remaining.isEmpty {
+            onDismiss()
+            return
+        }
+        currentURL = remaining[min(index, remaining.count - 1)]
+        items = remaining
     }
 
     /// 只實際載入目前這一頁與左右各一頁，其餘頁面是空白，避免大量原圖／影片同時佔用記憶體
@@ -1748,16 +1840,46 @@ struct FullScreenMediaPager: View {
         if abs(index - currentIndex) <= 1 {
             if VaultStore.isVideo(url) {
                 FullScreenVideoPage(url: url, isActive: url == currentURL)
+                    .simultaneousGesture(swiftUIDismissDrag)
             } else {
-                FullScreenPhotoPage(url: url)
+                FullScreenPhotoPage(
+                    url: url,
+                    isActive: url == currentURL,
+                    onZoomChanged: { zoomed in
+                        if url == currentURL { isZoomed = zoomed }
+                    },
+                    onDismissDragChanged: { y in
+                        guard !showDeleteConfirm else { return }
+                        dragOffset = CGSize(width: 0, height: max(0, y))
+                    },
+                    onDismissDragEnded: { y, predictedY, x in
+                        finishDismissDrag(translationY: y, predictedEndY: predictedY, translationX: x)
+                    }
+                )
             }
         } else {
             Color.clear
         }
     }
 
-    /// 與 1.0 相同的下滑關閉規則；只有「往下為主」的拖曳才會移動畫面，水平滑動留給左右換頁
-    private var dismissDrag: some Gesture {
+    private func finishDismissDrag(translationY: CGFloat, predictedEndY: CGFloat, translationX: CGFloat) {
+        guard !showDeleteConfirm else { return }
+        let shouldClose = FullScreenDismiss.shouldDismiss(
+            translationY: translationY,
+            predictedEndY: predictedEndY,
+            translationX: translationX
+        )
+        if shouldClose {
+            onDismiss()
+        } else {
+            withAnimation(.interactiveSpring()) {
+                dragOffset = .zero
+            }
+        }
+    }
+
+    /// 影片頁用的下滑關閉（照片頁改由縮放元件內的 UIKit 手勢處理，才不會跟捏合／左右換頁打架）
+    private var swiftUIDismissDrag: some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
                 guard !showDeleteConfirm else { return }
@@ -1769,35 +1891,37 @@ struct FullScreenMediaPager: View {
                 }
             }
             .onEnded { value in
-                guard !showDeleteConfirm else { return }
-                let shouldClose = FullScreenDismiss.shouldDismiss(
+                finishDismissDrag(
                     translationY: value.translation.height,
                     predictedEndY: value.predictedEndTranslation.height,
                     translationX: value.translation.width
                 )
-                if shouldClose {
-                    onDismiss()
-                } else {
-                    withAnimation(.interactiveSpring()) {
-                        dragOffset = .zero
-                    }
-                }
             }
     }
 }
 
-/// 全螢幕單張照片（HEIC／HEIF／JPEG／PNG 都用 ImageIO 解碼）
+/// 全螢幕單張照片（HEIC／HEIF／JPEG／PNG 都用 ImageIO 解碼），可捏合／雙擊縮放
 struct FullScreenPhotoPage: View {
     let url: URL
+    let isActive: Bool
+    let onZoomChanged: (Bool) -> Void
+    let onDismissDragChanged: (CGFloat) -> Void
+    let onDismissDragEnded: (CGFloat, CGFloat, CGFloat) -> Void
+
     @State private var image: UIImage?
     @State private var failed = false
 
     var body: some View {
         ZStack {
             if let image = image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
+                ZoomableImageView(
+                    image: image,
+                    isActive: isActive,
+                    onZoomChanged: onZoomChanged,
+                    onDismissDragChanged: onDismissDragChanged,
+                    onDismissDragEnded: onDismissDragEnded
+                )
+                .ignoresSafeArea()
             } else if failed {
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
@@ -1821,6 +1945,268 @@ struct FullScreenPhotoPage: View {
             image = loaded
             failed = (loaded == nil)
         }
+    }
+}
+
+// MARK: - 捏合縮放（UIScrollView：原生捏合、雙擊放大、放大後拖曳平移）
+//
+// 縮放比例 = 1 時，內容不比畫面大，UIScrollView 不會吃掉水平滑動，外層 TabView 照常左右換頁；
+// 放大後水平拖曳變成平移照片。下滑關閉只在比例 = 1 且「往下為主」時才啟動。
+
+struct ZoomableImageView: UIViewRepresentable {
+    let image: UIImage
+    let isActive: Bool
+    let onZoomChanged: (Bool) -> Void
+    let onDismissDragChanged: (CGFloat) -> Void
+    let onDismissDragEnded: (CGFloat, CGFloat, CGFloat) -> Void
+
+    func makeUIView(context: Context) -> ZoomingImageScrollView {
+        let view = ZoomingImageScrollView()
+        view.image = image
+        return view
+    }
+
+    func updateUIView(_ view: ZoomingImageScrollView, context: Context) {
+        view.image = image
+        view.onZoomChanged = onZoomChanged
+        view.onDismissDragChanged = onDismissDragChanged
+        view.onDismissDragEnded = onDismissDragEnded
+        // 滑到別頁時，把旁邊那頁的縮放還原
+        if !isActive {
+            view.resetZoom(animated: false)
+        }
+    }
+}
+
+final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
+    static let maxZoom: CGFloat = 5
+    static let doubleTapZoom: CGFloat = 2.5
+
+    let imageView = UIImageView()
+    var onZoomChanged: ((Bool) -> Void)?
+    var onDismissDragChanged: ((CGFloat) -> Void)?
+    var onDismissDragEnded: ((CGFloat, CGFloat, CGFloat) -> Void)?
+
+    private var lastLayoutSize: CGSize = .zero
+    private var wasZoomed = false
+    private var dismissPan: UIPanGestureRecognizer!
+    /// 下滑關閉手勢用獨立的 delegate，避免覆寫 UIScrollView 內部對自己捏合／拖曳手勢的處理
+    private lazy var dismissPanDelegate = DismissPanDelegate(owner: self)
+
+    var image: UIImage? {
+        didSet {
+            guard image !== oldValue else { return }
+            imageView.image = image
+            lastLayoutSize = .zero
+            setNeedsLayout()
+        }
+    }
+
+    var isZoomed: Bool { zoomScale > minimumZoomScale + 0.01 }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        backgroundColor = .clear
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        decelerationRate = .fast
+        bouncesZoom = true
+        minimumZoomScale = 1
+        maximumZoomScale = Self.maxZoom
+        imageView.contentMode = .scaleAspectFit
+        imageView.isUserInteractionEnabled = true
+        addSubview(imageView)
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        addGestureRecognizer(doubleTap)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDismissPan(_:)))
+        pan.delegate = dismissPanDelegate
+        addGestureRecognizer(pan)
+        dismissPan = pan
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != lastLayoutSize, bounds.width > 0, bounds.height > 0 {
+            // 首次顯示或旋轉：回到 1 倍，重新以「完整顯示」大小擺放
+            lastLayoutSize = bounds.size
+            zoomScale = 1
+            imageView.frame = CGRect(origin: .zero, size: fittedSize())
+            contentSize = imageView.frame.size
+        }
+        centerImage()
+    }
+
+    private func fittedSize() -> CGSize {
+        guard let size = image?.size, size.width > 0, size.height > 0 else { return bounds.size }
+        let scale = min(bounds.width / size.width, bounds.height / size.height)
+        return CGSize(width: size.width * scale, height: size.height * scale)
+    }
+
+    /// 照片比畫面小的方向置中（Apple PhotoScroller 範例的做法）
+    private func centerImage() {
+        var frame = imageView.frame
+        frame.origin.x = frame.width < bounds.width ? (bounds.width - frame.width) / 2 : 0
+        frame.origin.y = frame.height < bounds.height ? (bounds.height - frame.height) / 2 : 0
+        imageView.frame = frame
+    }
+
+    func resetZoom(animated: Bool) {
+        guard isZoomed else { return }
+        setZoomScale(minimumZoomScale, animated: animated)
+    }
+
+    // MARK: UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        centerImage()
+        let zoomed = isZoomed
+        if zoomed != wasZoomed {
+            wasZoomed = zoomed
+            onZoomChanged?(zoomed)
+        }
+    }
+
+    // MARK: 手勢
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        if isZoomed {
+            setZoomScale(minimumZoomScale, animated: true)
+        } else {
+            let point = recognizer.location(in: imageView)
+            let width = bounds.width / Self.doubleTapZoom
+            let height = bounds.height / Self.doubleTapZoom
+            zoom(to: CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height), animated: true)
+        }
+    }
+
+    @objc private func handleDismissPan(_ recognizer: UIPanGestureRecognizer) {
+        let translation = recognizer.translation(in: nil)
+        switch recognizer.state {
+        case .changed:
+            onDismissDragChanged?(translation.y)
+        case .ended, .cancelled, .failed:
+            let velocity = recognizer.velocity(in: nil)
+            // 約略換算 SwiftUI predictedEndTranslation（以目前速度再滑 0.25 秒）
+            let predictedY = translation.y + velocity.y * 0.25
+            onDismissDragEnded?(translation.y, predictedY, translation.x)
+        default:
+            break
+        }
+    }
+
+    /// 只有 1 倍、而且「往下為主」才開始下滑關閉
+    fileprivate func shouldBeginDismissPan(_ pan: UIPanGestureRecognizer) -> Bool {
+        guard !isZoomed else { return false }
+        let velocity = pan.velocity(in: self)
+        return velocity.y > 0 && velocity.y > abs(velocity.x)
+    }
+}
+
+private final class DismissPanDelegate: NSObject, UIGestureRecognizerDelegate {
+    weak var owner: ZoomingImageScrollView?
+
+    init(owner: ZoomingImageScrollView) {
+        self.owner = owner
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let owner = owner else { return false }
+        return owner.shouldBeginDismissPan(pan)
+    }
+
+    /// 與外層左右換頁同時辨識；往下為主時外層不會換頁，水平為主時這個手勢根本不會開始
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+}
+
+// MARK: - 分享（系統分享選單，例如 LINE；由使用者主動操作，不經過任何伺服器）
+
+enum VaultShare {
+    struct Prepared {
+        let files: [URL]
+        let tempFolder: URL?
+    }
+
+    /// convertHEIFToJPEG = true 時，HEIC／HEIF 先轉成暫存 JPEG（保留 EXIF 與方向），分享完就刪除
+    @MainActor
+    static func share(_ urls: [URL], convertHEIFToJPEG: Bool) {
+        guard !urls.isEmpty else { return }
+        Task { @MainActor in
+            let prepared = await Task.detached(priority: .userInitiated) {
+                prepare(urls, convertHEIFToJPEG: convertHEIFToJPEG)
+            }.value
+            present(prepared)
+        }
+    }
+
+    static func prepare(_ urls: [URL], convertHEIFToJPEG: Bool) -> Prepared {
+        guard convertHEIFToJPEG, urls.contains(where: { VaultFormats.isHEIF($0) }) else {
+            return Prepared(files: urls, tempFolder: nil)
+        }
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ShareExport-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var files: [URL] = []
+        for url in urls {
+            if VaultFormats.isHEIF(url),
+               let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let jpeg = VaultFormats.writeJPEG(
+                   from: source,
+                   to: folder.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".jpg")
+               ) {
+                files.append(jpeg)
+            } else {
+                files.append(url)
+            }
+        }
+        return Prepared(files: files, tempFolder: folder)
+    }
+
+    @MainActor
+    private static func present(_ prepared: Prepared) {
+        guard let top = topViewController() else {
+            if let folder = prepared.tempFolder { try? FileManager.default.removeItem(at: folder) }
+            return
+        }
+        let controller = UIActivityViewController(activityItems: prepared.files, applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            if let folder = prepared.tempFolder {
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }
+        if let popover = controller.popoverPresentationController {
+            // iPad 需要錨點，放在畫面下方中央
+            popover.sourceView = top.view
+            popover.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.maxY - 80, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        top.present(controller, animated: true)
+    }
+
+    @MainActor
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes.flatMap { $0.windows }
+        let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
     }
 }
 

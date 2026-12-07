@@ -1,0 +1,226 @@
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+// 這個檔案同時編進主 App 與 Share Extension，只能用 App Extension 允許的 API（不可用 UIApplication.shared）。
+
+// MARK: - 媒體格式（純邏輯，可單測）
+
+enum VaultFormats {
+    /// 照片：1.0 匯入的都是 jpg；1.1 起保存原始 HEIC／HEIF／JPEG／PNG
+    static let photoExtensions: Set<String> = ["jpg", "jpeg", "heic", "heif", "png"]
+    /// 影片：保存原始 mov／mp4／m4v
+    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+    static let mediaExtensions: Set<String> = photoExtensions.union(videoExtensions)
+
+    static func isMediaFile(_ url: URL) -> Bool {
+        mediaExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func isVideo(_ url: URL) -> Bool {
+        videoExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// HEIC／HEIF 分享到某些 App 可能不相容，提供「轉成 JPEG 分享」選項
+    static func isHEIF(_ url: URL) -> Bool {
+        ["heic", "heif"].contains(url.pathExtension.lowercased())
+    }
+
+    /// 影像格式（UTType identifier）對應副檔名。只有這四種會「原檔照存」。
+    static func originalImageExtension(forTypeIdentifier identifier: String) -> String? {
+        guard let type = UTType(identifier) else { return nil }
+        if type.conforms(to: .heic) { return "heic" }
+        if type.conforms(to: .heif) { return "heif" }
+        if type.conforms(to: .jpeg) { return "jpg" }
+        if type.conforms(to: .png) { return "png" }
+        return nil
+    }
+
+    /// 影片副檔名：保留 mov／mp4／m4v，其他依 UTType 判斷，最後退回 mov
+    static func videoExtension(for fileURL: URL) -> String {
+        let ext = fileURL.pathExtension.lowercased()
+        if videoExtensions.contains(ext) { return ext }
+        if let type = UTType(filenameExtension: ext) {
+            if type.conforms(to: .mpeg4Movie) { return "mp4" }
+            if type.conforms(to: .appleProtectedMPEG4Video) { return "m4v" }
+            if let m4v = UTType("com.apple.m4v-video"), type.conforms(to: m4v) { return "m4v" }
+        }
+        return "mov"
+    }
+
+    /// 把影像原檔照存成 UUID.副檔名；不支援的格式才轉成 JPEG（保留中繼資料與方向）。
+    /// 來源可以是檔案（Share Extension）或記憶體中的 Data（相簿匯入，一次一張）。
+    static func storeOriginalImage(source: CGImageSource, originalData: Data?, originalFile: URL?, into directory: URL) -> URL? {
+        guard CGImageSourceGetCount(source) > 0, let sourceType = CGImageSourceGetType(source) else { return nil }
+        let typeIdentifier = sourceType as String
+        let fm = FileManager.default
+        if let ext = originalImageExtension(forTypeIdentifier: typeIdentifier) {
+            let target = directory.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            do {
+                if let data = originalData {
+                    try data.write(to: target, options: [.atomic])
+                } else if let file = originalFile {
+                    try fm.copyItem(at: file, to: target)
+                } else {
+                    return nil
+                }
+                return target
+            } catch {
+                return nil
+            }
+        }
+        return writeJPEG(from: source, to: directory.appendingPathComponent("\(UUID().uuidString).jpg"))
+    }
+
+    /// 以 ImageIO 轉成 JPEG，CGImageDestinationAddImageFromSource 會一併帶上 EXIF 與方向
+    static func writeJPEG(from source: CGImageSource, to target: URL, quality: Double = 0.9) -> URL? {
+        guard CGImageSourceGetCount(source) > 0,
+              let destination = CGImageDestinationCreateWithURL(target as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImageFromSource(destination, source, 0, options as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? target : nil
+    }
+}
+
+// MARK: - 「分享」收件匣（App Group 共用容器）
+//
+// 系統「照片」App 的分享選單 → Share Extension 把原檔存進 App Group 的 ShareInbox/，
+// 主 App 每次啟動或回到前景時，把收件匣裡的檔案「移動」到保險庫根目錄。
+// 這樣 1.0 使用者原本在 Documents/VaultPhotos 的照片完全不用搬移，也不會遺失。
+
+enum ShareInbox {
+    static let appGroupID = "group.com.kunhua.KunPhotoVault"
+    /// 寫入中的檔案先用這個副檔名，完成後才改名，主 App 不會搬到寫一半的檔案
+    static let partialSuffix = "partial"
+
+    /// App Group 未設定（例如描述檔還沒有 App Groups 權限）時回傳 nil，功能自動停用，不會閃退
+    static func inboxURL() -> URL? {
+        guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) else {
+            return nil
+        }
+        let inbox = container.appendingPathComponent("ShareInbox", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: inbox.path) {
+            try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        }
+        return inbox
+    }
+
+    // MARK: Share Extension 端：存入收件匣
+
+    /// 存一個分享項目。影片與照片都以檔案方式複製，不整包讀進記憶體（Extension 記憶體上限很低）。
+    static func save(provider: NSItemProvider, into inbox: URL) async -> Bool {
+        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+        let isImage = types.contains { $0.conforms(to: .image) }
+        let movieType = types.first { $0.conforms(to: .movie) }
+        if let movieType = movieType, !isImage {
+            return await loadFile(provider, typeIdentifier: movieType.identifier) { file in
+                storeVideo(from: file, into: inbox)
+            }
+        }
+        // 原況照片（Live Photo）也會走這裡，只存靜態照片
+        guard let imageType = types.first(where: { $0.conforms(to: .image) }) else { return false }
+        let savedFromFile = await loadFile(provider, typeIdentifier: imageType.identifier) { file in
+            storeImage(from: file, into: inbox)
+        }
+        if savedFromFile { return true }
+        // 有些來源只提供 Data（例如截圖編輯器），單張照片才用這條路
+        return await withCheckedContinuation { continuation in
+            _ = provider.loadDataRepresentation(forTypeIdentifier: imageType.identifier) { data, _ in
+                guard let data = data else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                continuation.resume(returning: storeImage(data: data, into: inbox))
+            }
+        }
+    }
+
+    /// loadFileRepresentation 給的暫存檔只在 callback 內有效，所以在 callback 裡同步複製
+    private static func loadFile(_ provider: NSItemProvider, typeIdentifier: String, handler: @escaping (URL) -> Bool) async -> Bool {
+        await withCheckedContinuation { continuation in
+            _ = provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, _ in
+                guard let url = url else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                continuation.resume(returning: handler(url))
+            }
+        }
+    }
+
+    /// 先寫到 UUID.ext.partial 再改名成 UUID.ext
+    private static func finalize(_ partial: URL) -> Bool {
+        let final = partial.deletingPathExtension()
+        do {
+            try FileManager.default.moveItem(at: partial, to: final)
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: partial)
+            return false
+        }
+    }
+
+    static func storeVideo(from file: URL, into inbox: URL) -> Bool {
+        let partial = inbox.appendingPathComponent("\(UUID().uuidString).\(VaultFormats.videoExtension(for: file)).\(partialSuffix)")
+        do {
+            try FileManager.default.copyItem(at: file, to: partial)
+        } catch {
+            return false
+        }
+        return finalize(partial)
+    }
+
+    static func storeImage(from file: URL, into inbox: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return false }
+        return storeImage(source: source, data: nil, file: file, inbox: inbox)
+    }
+
+    static func storeImage(data: Data, into inbox: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        return storeImage(source: source, data: data, file: nil, inbox: inbox)
+    }
+
+    private static func storeImage(source: CGImageSource, data: Data?, file: URL?, inbox: URL) -> Bool {
+        // 先存到暫存子資料夾，再以 .partial 改名流程放進收件匣
+        let staging = inbox.appendingPathComponent(".staging", isDirectory: true)
+        try? FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        guard let stored = VaultFormats.storeOriginalImage(source: source, originalData: data, originalFile: file, into: staging) else {
+            return false
+        }
+        let partial = inbox.appendingPathComponent(stored.lastPathComponent + "." + partialSuffix)
+        do {
+            try FileManager.default.moveItem(at: stored, to: partial)
+        } catch {
+            try? FileManager.default.removeItem(at: stored)
+            return false
+        }
+        return finalize(partial)
+    }
+
+    // MARK: 主 App 端：把收件匣搬進保險庫
+
+    /// 回傳搬進 destination 的檔案數。只搬已完成（非 .partial、非隱藏）的照片／影片檔。
+    static func drain(into destination: URL) -> Int {
+        guard let inbox = inboxURL() else { return 0 }
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        var moved = 0
+        for file in files where VaultFormats.isMediaFile(file) {
+            var target = destination.appendingPathComponent(file.lastPathComponent)
+            if fm.fileExists(atPath: target.path) {
+                target = destination.appendingPathComponent("\(UUID().uuidString).\(file.pathExtension.lowercased())")
+            }
+            do {
+                try fm.moveItem(at: file, to: target)
+                moved += 1
+            } catch {
+                continue
+            }
+        }
+        return moved
+    }
+}
