@@ -66,6 +66,12 @@ workflows:
             ''|*[!0-9]*) LATEST_BUILD_NUMBER=0 ;;
           esac
           NEXT_BUILD=$((LATEST_BUILD_NUMBER + 1))
+          # 1.1 build numbers must be greater than the last 1.0 TestFlight build (5).
+          # If the latest-build lookup fails or returns 0–5, use 6 so we never ship a build ≤ 5.
+          if [ "$NEXT_BUILD" -le 5 ]; then
+            echo "Floor applied: NEXT_BUILD was $NEXT_BUILD, using 6 (must be > 5)"
+            NEXT_BUILD=6
+          fi
           echo "Latest TestFlight build: $LATEST_BUILD_NUMBER -> using build number $NEXT_BUILD"
           sed -i '' "s/CURRENT_PROJECT_VERSION = [0-9]*;/CURRENT_PROJECT_VERSION = $NEXT_BUILD;/g" "$CM_BUILD_DIR/$XCODE_PROJECT/project.pbxproj"
           grep -n "CURRENT_PROJECT_VERSION" "$CM_BUILD_DIR/$XCODE_PROJECT/project.pbxproj"

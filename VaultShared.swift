@@ -6,6 +6,65 @@ import UniformTypeIdentifiers
 
 // MARK: - 媒體格式（純邏輯，可單測）
 
+// MARK: - 匯入錯誤（相簿匯入與 Share Extension 共用，可單測）
+
+enum VaultImportError: Error, Equatable {
+    case unsupportedFormat
+    case unreadable
+    case diskFull
+    case writeFailed
+    case directoryUnavailable
+
+    var localizedMessage: String {
+        switch self {
+        case .unsupportedFormat: return "格式不支援"
+        case .unreadable: return "讀取失敗"
+        case .diskFull: return "空間不足"
+        case .writeFailed: return "寫入失敗"
+        case .directoryUnavailable: return "無法建立資料夾"
+        }
+    }
+
+    /// 依系統錯誤判斷是不是磁碟已滿（含底層的 POSIX ENOSPC）
+    static func isDiskFull(_ error: Error) -> Bool {
+        isDiskFull(error as NSError, depth: 0)
+    }
+
+    private static func isDiskFull(_ ns: NSError, depth: Int) -> Bool {
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError { return true }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC) { return true }
+        if depth >= 4 { return false }
+        if let inner = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isDiskFull(inner, depth: depth + 1)
+        }
+        return false
+    }
+
+    static func fromWrite(_ error: Error) -> VaultImportError {
+        isDiskFull(error) ? .diskFull : .writeFailed
+    }
+}
+
+enum ImportFailureSummary {
+    /// 依失敗原因彙總中文說明。已成功的檔案會保留。
+    static func message(total: Int, failures: [VaultImportError]) -> String {
+        guard !failures.isEmpty else { return "" }
+        let success = max(0, total - failures.count)
+        var parts: [String] = []
+        let disk = failures.filter { $0 == .diskFull }.count
+        let format = failures.filter { $0 == .unsupportedFormat || $0 == .unreadable }.count
+        let write = failures.filter { $0 == .writeFailed || $0 == .directoryUnavailable }.count
+        if disk > 0 { parts.append("\(disk) 個因空間不足") }
+        if format > 0 { parts.append("\(format) 個因格式不支援或讀取失敗") }
+        if write > 0 { parts.append("\(write) 個因寫入失敗") }
+        let reason = parts.joined(separator: "，")
+        if success > 0 {
+            return "有 \(failures.count) 個項目無法匯入（\(reason)），其餘 \(success) 個已成功匯入。"
+        }
+        return "全部 \(total) 個項目都無法匯入（\(reason)）。"
+    }
+}
+
 enum VaultFormats {
     /// 照片：1.0 匯入的都是 jpg；1.1 起保存原始 HEIC／HEIF／JPEG／PNG
     static let photoExtensions: Set<String> = ["jpg", "jpeg", "heic", "heif", "png"]
@@ -50,8 +109,28 @@ enum VaultFormats {
 
     /// 把影像原檔照存成 UUID.副檔名；不支援的格式才轉成 JPEG（保留中繼資料與方向）。
     /// 來源可以是檔案（Share Extension）或記憶體中的 Data（相簿匯入，一次一張）。
+    static func ensureDirectory(_ directory: URL) -> VaultImportError? {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue {
+            return nil
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            return nil
+        } catch {
+            return VaultImportError.fromWrite(error) == .diskFull ? .diskFull : .directoryUnavailable
+        }
+    }
+
     static func storeOriginalImage(source: CGImageSource, originalData: Data?, originalFile: URL?, into directory: URL) -> URL? {
-        guard CGImageSourceGetCount(source) > 0, let sourceType = CGImageSourceGetType(source) else { return nil }
+        (try? storeOriginalImageResult(source: source, originalData: originalData, originalFile: originalFile, into: directory).get())
+    }
+
+    static func storeOriginalImageResult(source: CGImageSource, originalData: Data?, originalFile: URL?, into directory: URL) -> Result<URL, VaultImportError> {
+        if let dirError = ensureDirectory(directory) { return .failure(dirError) }
+        guard CGImageSourceGetCount(source) > 0, let sourceType = CGImageSourceGetType(source) else {
+            return .failure(.unreadable)
+        }
         let typeIdentifier = sourceType as String
         let fm = FileManager.default
         if let ext = originalImageExtension(forTypeIdentifier: typeIdentifier) {
@@ -62,14 +141,26 @@ enum VaultFormats {
                 } else if let file = originalFile {
                     try fm.copyItem(at: file, to: target)
                 } else {
-                    return nil
+                    return .failure(.unreadable)
                 }
-                return target
+                return .success(target)
             } catch {
-                return nil
+                try? fm.removeItem(at: target)
+                return .failure(VaultImportError.fromWrite(error))
             }
         }
-        return writeJPEG(from: source, to: directory.appendingPathComponent("\(UUID().uuidString).jpg"))
+        // 少見格式：轉成 JPEG。轉檔本身失敗算格式不支援；寫入失敗才是空間／寫入問題
+        let target = directory.appendingPathComponent("\(UUID().uuidString).jpg")
+        guard let url = writeJPEG(from: source, to: target) else {
+            try? FileManager.default.removeItem(at: target)
+            if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: directory.path),
+               let free = attrs[.systemFreeSize] as? NSNumber, free.int64Value < 64 * 1024 {
+                return .failure(.diskFull)
+            }
+            // 來源其實能解碼（writeJPEG 已確認有 frame），多半是寫入失敗
+            return .failure(.writeFailed)
+        }
+        return .success(url)
     }
 
     /// 以 ImageIO 轉成 JPEG，CGImageDestinationAddImageFromSource 會一併帶上 EXIF 與方向

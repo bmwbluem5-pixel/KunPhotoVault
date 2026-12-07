@@ -70,6 +70,21 @@ enum GridDensity {
 
 // MARK: - 全螢幕下滑關閉（純邏輯可單測）
 
+enum ScreenSafeArea {
+    /// 目前視窗上方安全距離（瀏海／Dynamic Island／橫向狀態列）。讀不到時用 47（Island 常見值），至少 16。
+    static func topInset() -> CGFloat {
+        #if canImport(UIKit)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes.flatMap { $0.windows }
+        let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first
+        let top = window?.safeAreaInsets.top ?? 47
+        return max(top, 16)
+        #else
+        return 47
+        #endif
+    }
+}
+
 enum FullScreenDismiss {
     /// 下滑距離超過這個值就關閉（點）
     static let distanceThreshold: CGFloat = 140
@@ -476,8 +491,6 @@ enum VaultStore {
 
     // MARK: 縮圖快取（鍵值為檔案路徑；不依賴 UIKit，方便測試）
 
-    private static var cachedThumbnailKeys = Set<String>()
-
     /// 遞迴收集 items 底下所有照片與影片路徑（資料夾會往下走）
     static func photoURLs(under items: [URL]) -> [URL] {
         var result: [URL] = []
@@ -492,16 +505,7 @@ enum VaultStore {
         return result
     }
 
-    static func markThumbnailCached(for url: URL) {
-        cachedThumbnailKeys.insert(url.path)
-    }
-
-    static func isThumbnailCached(for url: URL) -> Bool {
-        cachedThumbnailKeys.contains(url.path)
-    }
-
     static func evictThumbnail(for url: URL) {
-        cachedThumbnailKeys.remove(url.path)
         evictSearchMeta(for: url)
         evictVideoDuration(for: url)
         #if canImport(UIKit)
@@ -657,10 +661,13 @@ enum VaultStore {
     /// 1.1：把相簿給的原始影像位元組「原封不動」存進保險庫，不再重新壓縮，EXIF／拍攝資訊完整保留。
     /// 用 ImageIO 讀出實際格式（HEIC／HEIF／JPEG／PNG）決定副檔名；檔名仍是 UUID，與 1.0 相同。
     /// 其他少見格式（GIF、TIFF、RAW 等）照片牆無法列出，才退回轉成 JPEG（保留中繼資料）。
-    static func saveOriginalImage(from rawData: Data, into directory: URL) -> Bool {
+    static func saveOriginalImage(from rawData: Data, into directory: URL) -> Result<URL, VaultImportError> {
         autoreleasepool {
-            guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else { return false }
-            return VaultFormats.storeOriginalImage(source: source, originalData: rawData, originalFile: nil, into: directory) != nil
+            guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+                  CGImageSourceGetCount(source) > 0 else {
+                return .failure(.unreadable)
+            }
+            return VaultFormats.storeOriginalImageResult(source: source, originalData: rawData, originalFile: nil, into: directory)
         }
     }
 
@@ -669,14 +676,18 @@ enum VaultStore {
     }
 
     /// 把匯入時暫存的影片檔「移動」進保險庫（同一個 App 容器內是改名，不會再複製一次，也不會整包讀進記憶體）
-    static func storeImportedVideo(at tempURL: URL, into directory: URL) -> Bool {
+    static func storeImportedVideo(at tempURL: URL, into directory: URL) -> Result<URL, VaultImportError> {
+        if let dirError = VaultFormats.ensureDirectory(directory) {
+            try? FileManager.default.removeItem(at: tempURL)
+            return .failure(dirError)
+        }
         let fileURL = directory.appendingPathComponent("\(UUID().uuidString).\(videoExtension(for: tempURL))")
         do {
             try FileManager.default.moveItem(at: tempURL, to: fileURL)
-            return true
+            return .success(fileURL)
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
-            return false
+            return .failure(VaultImportError.fromWrite(error))
         }
     }
 
@@ -725,7 +736,6 @@ enum VaultStore {
         if isVideo(url) {
             guard let image = videoThumbnail(for: url, maxPixel: maxPixel) else { return nil }
             thumbnailCache.setObject(image, forKey: key)
-            markThumbnailCached(for: url)
             return image
         }
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
@@ -739,7 +749,6 @@ enum VaultStore {
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         let image = UIImage(cgImage: cgImage)
         thumbnailCache.setObject(image, forKey: key)
-        markThumbnailCached(for: url)
         return image
     }
 
@@ -1056,10 +1065,7 @@ struct VaultFolderView: View {
         } else {
             ScrollView {
                 if isImporting {
-                    Text("匯入中 \(importProgress) / \(importTotal)…")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                        .padding(.top, 8)
+                    importProgressText
                 }
                 LazyVGrid(columns: gridColumns, spacing: gridSpacing) {
                     ForEach(folders, id: \.self) { folder in
@@ -1079,14 +1085,14 @@ struct VaultFolderView: View {
     @ViewBuilder
     private var searchResultsContent: some View {
         if isSearchRunning && searchResults.isEmpty {
-            VStack(spacing: 12) {
+            centeredScrollableState {
                 ProgressView()
                 Text("正在搜尋保險庫…")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
         } else if searchResults.isEmpty {
-            VStack(spacing: 12) {
+            centeredScrollableState {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 40))
                     .foregroundColor(.secondary)
@@ -1097,7 +1103,7 @@ struct VaultFolderView: View {
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
+                    .padding(.horizontal, 24)
             }
         } else {
             ScrollView {
@@ -1130,18 +1136,45 @@ struct VaultFolderView: View {
         }
     }
 
+    /// 空狀態與搜尋無結果：置中顯示，內容比畫面高時（iPhone SE、大字體）可以捲動
+    private func centeredScrollableState<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        GeometryReader { geo in
+            ScrollView {
+                VStack(spacing: 12) {
+                    content()
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 24)
+                .frame(minWidth: geo.size.width, minHeight: geo.size.height)
+            }
+        }
+    }
+
+    private var importProgressText: some View {
+        Text("匯入中 \(importProgress) / \(importTotal)…")
+            .font(.footnote)
+            .foregroundColor(.secondary)
+            .padding(.top, 8)
+            .accessibilityLabel("匯入中，第 \(importProgress) 個，共 \(importTotal) 個")
+    }
+
     private var emptyState: some View {
-        VStack(spacing: 12) {
+        // 空資料夾匯入時也顯示進度（以前只畫在有內容的列表裡，第一次匯入看不到）
+        centeredScrollableState {
+            if isImporting {
+                importProgressText
+            }
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.system(size: 48))
                 .foregroundColor(.secondary)
             Text(isRoot ? "尚未儲存任何照片或影片" : "這個資料夾是空的")
                 .font(.headline)
+                .multilineTextAlignment(.center)
             Text("點擊右上角「＋」從相簿複製照片或影片到保險庫（保留原始檔，可一次選取任意數量）。要用「選取」一次移動或刪除多個項目，資料夾請從「⋯」選單新增。相簿原檔刪除也不受影響。")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
+                .padding(.horizontal, 24)
         }
     }
 
@@ -1532,7 +1565,7 @@ struct VaultFolderView: View {
         importTotal = items.count
         importProgress = 0
         let destination = folderURL
-        var failed = 0
+        var failures: [VaultImportError] = []
 
         // 逐項處理：照片一次只在記憶體中保留一張原圖；影片以檔案方式接收，不讀進記憶體
         for (index, item) in items.enumerated() {
@@ -1541,20 +1574,20 @@ struct VaultFolderView: View {
             let isVideoItem = types.contains { $0.conforms(to: .movie) } && !types.contains { $0.conforms(to: .image) }
             if isVideoItem {
                 if let video = try? await item.loadTransferable(type: VaultVideoFile.self) {
-                    let saved = await Task.detached(priority: .utility) {
+                    let result = await Task.detached(priority: .utility) {
                         VaultStore.storeImportedVideo(at: video.url, into: destination)
                     }.value
-                    if !saved { failed += 1 }
+                    if case .failure(let error) = result { failures.append(error) }
                 } else {
-                    failed += 1
+                    failures.append(.unreadable)
                 }
             } else if let rawData = try? await item.loadTransferable(type: Data.self) {
-                let saved = await Task.detached(priority: .utility) {
+                let result = await Task.detached(priority: .utility) {
                     VaultStore.saveOriginalImage(from: rawData, into: destination)
                 }.value
-                if !saved { failed += 1 }
+                if case .failure(let error) = result { failures.append(error) }
             } else {
-                failed += 1
+                failures.append(.unreadable)
             }
             importProgress = index + 1
         }
@@ -1562,8 +1595,8 @@ struct VaultFolderView: View {
         selectedItems = []
         isImporting = false
         reload()
-        if failed > 0 {
-            message = "有 \(failed) 個項目無法匯入（格式不支援或讀取失敗），其餘 \(items.count - failed) 個已成功匯入。"
+        if !failures.isEmpty {
+            message = ImportFailureSummary.message(total: items.count, failures: failures)
         }
     }
 }
@@ -1756,6 +1789,7 @@ struct FullScreenMediaPager: View {
     @State private var dragOffset: CGSize = .zero
     @State private var isZoomed = false
     @State private var showDeleteError = false
+    @State private var topSafeInset: CGFloat = ScreenSafeArea.topInset()
 
     init(items: [URL], startURL: URL, onDismiss: @escaping () -> Void, onDelete: @escaping (URL) -> Bool) {
         _items = State(initialValue: items.contains(startURL) ? items : [startURL])
@@ -1796,6 +1830,13 @@ struct FullScreenMediaPager: View {
                 .opacity(dragOpacity)
                 .allowsHitTesting(dragOffset == .zero)
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { topSafeInset = ScreenSafeArea.topInset() }
+                    .onChange(of: geo.size) { _ in topSafeInset = ScreenSafeArea.topInset() }
+            }
+        )
         .alert(deleteTitle, isPresented: $showDeleteConfirm) {
             Button("刪除", role: .destructive) { deleteCurrent() }
             Button("取消", role: .cancel) {}
@@ -1819,6 +1860,7 @@ struct FullScreenMediaPager: View {
 
     private func topBar(currentIndex: Int) -> some View {
         VStack {
+            // 避開瀏海／Dynamic Island／橫向狀態列（背景與 TabView 使用 ignoresSafeArea，按鈕列必須自己加 inset）
             HStack(spacing: 0) {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark.circle.fill")
@@ -1853,6 +1895,7 @@ struct FullScreenMediaPager: View {
                 }
                 .accessibilityLabel("刪除")
             }
+            .padding(.top, topSafeInset)
             Spacer()
         }
     }
@@ -1915,7 +1958,7 @@ struct FullScreenMediaPager: View {
     private func page(for url: URL, index: Int, currentIndex: Int) -> some View {
         if abs(index - currentIndex) <= 1 {
             if VaultStore.isVideo(url) {
-                FullScreenVideoPage(url: url, isActive: url == currentURL)
+                FullScreenVideoPage(url: url, isActive: url == currentURL, topChrome: topSafeInset + 52)
                     .simultaneousGesture(swiftUIDismissDrag)
             } else {
                 FullScreenPhotoPage(
@@ -2363,6 +2406,8 @@ enum VaultShare {
 struct FullScreenVideoPage: View {
     let url: URL
     let isActive: Bool
+    /// 上方關閉／分享／刪除列佔去的高度（含安全區域），避免蓋住播放器控制鈕。不再寫死 60。
+    var topChrome: CGFloat = 52
 
     @State private var player: AVPlayer?
     @State private var poster: UIImage?
@@ -2380,8 +2425,8 @@ struct FullScreenVideoPage: View {
                     .tint(.white)
             }
         }
-        // 上方留給關閉／刪除按鈕，避免蓋住播放器自己的控制鈕
-        .padding(.top, 60)
+        // 上方留給關閉／分享／刪除按鈕，高度依安全區域計算
+        .padding(.top, topChrome)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: url) {
             let target = url
