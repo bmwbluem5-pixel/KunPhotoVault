@@ -202,10 +202,13 @@ enum ShareInbox {
     // MARK: 主 App 端：把收件匣搬進保險庫
 
     /// 回傳搬進 destination 的檔案數。只搬已完成（非 .partial、非隱藏）的照片／影片檔。
+    /// 永不遺失：同一磁碟區先用 moveItem（系統層級的改名，原子操作，不會有一半的狀態）；
+    /// 若改名失敗，改用「複製 → 核對大小 → 才刪收件匣原檔」，核對不過就刪掉複本、原檔留在收件匣下次再試。
     static func drain(into destination: URL) -> Int {
         guard let inbox = inboxURL() else { return 0 }
+        cleanupStale(in: inbox)
         let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+        guard let files = try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
             return 0
         }
         var moved = 0
@@ -214,13 +217,58 @@ enum ShareInbox {
             if fm.fileExists(atPath: target.path) {
                 target = destination.appendingPathComponent("\(UUID().uuidString).\(file.pathExtension.lowercased())")
             }
-            do {
-                try fm.moveItem(at: file, to: target)
-                moved += 1
-            } catch {
-                continue
-            }
+            if transferSafely(file, to: target) { moved += 1 }
         }
         return moved
+    }
+
+    static func fileSize(_ url: URL) -> Int? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue
+    }
+
+    /// 把 source 安全地放到 target；成功才回傳 true。任何失敗都保證 source 仍在原處。
+    static func transferSafely(_ source: URL, to target: URL) -> Bool {
+        let fm = FileManager.default
+        guard let originalSize = fileSize(source) else { return false }
+        do {
+            try fm.moveItem(at: source, to: target)
+            if fileSize(target) == originalSize { return true }
+            // 理論上不會發生；保守處理：放回收件匣
+            try? fm.moveItem(at: target, to: source)
+            return false
+        } catch {
+            // 改名失敗（例如跨磁碟區）：複製 → 核對 → 刪原檔
+            do {
+                try fm.copyItem(at: source, to: target)
+            } catch {
+                try? fm.removeItem(at: target)
+                return false
+            }
+            guard fileSize(target) == originalSize else {
+                try? fm.removeItem(at: target)
+                return false
+            }
+            try? fm.removeItem(at: source)
+            return true
+        }
+    }
+
+    /// 清掉超過 1 天還沒完成的暫存檔（Extension 被系統中止時可能留下）
+    static func cleanupStale(in inbox: URL, olderThan age: TimeInterval = 24 * 60 * 60) {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-age)
+        var candidates: [URL] = []
+        if let files = try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil, options: []) {
+            candidates += files.filter { $0.pathExtension == partialSuffix }
+        }
+        let staging = inbox.appendingPathComponent(".staging", isDirectory: true)
+        if let files = try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil, options: []) {
+            candidates += files
+        }
+        for file in candidates {
+            if let modified = (try? fm.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date, modified < cutoff {
+                try? fm.removeItem(at: file)
+            }
+        }
     }
 }

@@ -95,6 +95,48 @@ enum FullScreenDismiss {
     }
 }
 
+// MARK: - 放大時要載入多清楚的圖（純邏輯可單測）
+
+enum ZoomResolution {
+    /// 一般顯示用的最長邊（像素）
+    static let basePixel: CGFloat = 3072
+    /// 放大時的階層：只在需要時往上換一層，避免每次捏合都重新解碼；最高 6144（約 113 MB），只給目前這一頁
+    static let levels: [CGFloat] = [4096, 6144]
+
+    /// 回傳應該載入的最長邊；不需要換更清楚的圖時回傳 nil
+    /// - fittedLongestPoints: 1 倍時照片在畫面上的最長邊（點）
+    /// - displayScale: 螢幕倍率（@3x = 3）
+    /// - zoomScale: 目前放大倍率
+    /// - loadedPixel: 目前已載入圖片的最長邊（像素）
+    /// - originalPixel: 原圖最長邊（像素）
+    static func targetPixel(fittedLongestPoints: CGFloat, displayScale: CGFloat, zoomScale: CGFloat,
+                            loadedPixel: CGFloat, originalPixel: CGFloat) -> CGFloat? {
+        guard zoomScale > 1.01, originalPixel > loadedPixel * 1.05 else { return nil }
+        let needed = fittedLongestPoints * displayScale * zoomScale
+        guard needed > loadedPixel * 1.15 else { return nil }
+        let level = levels.first(where: { $0 >= needed }) ?? levels[levels.count - 1]
+        let target = min(level, originalPixel)
+        return target > loadedPixel * 1.05 ? target : nil
+    }
+}
+
+// MARK: - 全螢幕刪除後的清單與選取（純邏輯可單測）
+
+enum PagerDeletion {
+    static func remaining<T>(after index: Int, in items: [T]) -> [T] {
+        guard items.indices.contains(index) else { return items }
+        var copy = items
+        copy.remove(at: index)
+        return copy
+    }
+
+    /// 刪除 index 那一項後要顯示哪一項：原位置的下一項；刪的是最後一項就顯示新的最後一項；清單空了回傳 nil
+    static func nextSelection<T>(afterDeleting index: Int, remaining: [T]) -> T? {
+        guard !remaining.isEmpty else { return nil }
+        return remaining[min(max(index, 0), remaining.count - 1)]
+    }
+}
+
 // MARK: - 照片搜尋（中繼資料版，純邏輯可單測）
 
 struct PhotoSearchRecord: Equatable {
@@ -717,7 +759,7 @@ enum VaultStore {
     }
 
     /// 全螢幕用的照片：以 ImageIO 解碼（支援 HEIC／PNG／JPEG，套用 EXIF 方向），最長邊限制避免大圖吃光記憶體
-    static func fullImage(for url: URL, maxPixel: CGFloat = 3072) -> UIImage? {
+    static func fullImage(for url: URL, maxPixel: CGFloat = ZoomResolution.basePixel) -> UIImage? {
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else { return nil }
         let options: [CFString: Any] = [
@@ -728,6 +770,17 @@ enum VaultStore {
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: cgImage)
+    }
+
+    /// 原圖像素尺寸（只讀檔頭，不解碼）
+    static func pixelSize(for url: URL) -> CGSize? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height = props[kCGImagePropertyPixelHeight] as? NSNumber else {
+            return nil
+        }
+        return CGSize(width: width.doubleValue, height: height.doubleValue)
     }
 
     /// 長度顯示，例如 0:42、12:05、1:02:03
@@ -808,8 +861,9 @@ struct ContentView: View {
                 ShareInbox.drain(into: root)
             }.value
             isDrainingInbox = false
-            guard moved > 0 else { return }
+            // 每次回到前景都重新掃描目前畫面（檔案也可能由其他方式改變），有搬入時另外提示
             NotificationCenter.default.post(name: .vaultContentsDidChange, object: nil)
+            guard moved > 0 else { return }
             shareInboxMessage = "從「照片」分享的 \(moved) 個項目已存入「\(appDisplayName)」最上層。"
         }
     }
@@ -931,7 +985,7 @@ struct VaultFolderView: View {
                     items: photo.items,
                     startURL: photo.startURL,
                     onDismiss: { fullScreenPhoto = nil },
-                    onDelete: { url in deletePhoto(url) } // 全螢幕會自己切到下一張
+                    onDelete: { url in deleteFromViewer(url) } // 成功才從全螢幕清單移除並切到下一張
                 )
             }
             .sheet(isPresented: $showMoveSheet) {
@@ -1396,6 +1450,18 @@ struct VaultFolderView: View {
         reload()
     }
 
+    /// 全螢幕刪除：回傳是否真的刪掉。失敗時全螢幕保持原狀並自己顯示錯誤（照片牆的提示框被全螢幕蓋住看不到）
+    private func deleteFromViewer(_ url: URL) -> Bool {
+        do {
+            try VaultStore.deleteItems([url])
+        } catch {
+            reload()
+            return false
+        }
+        reload()
+        return !FileManager.default.fileExists(atPath: url.path)
+    }
+
     private func deletePhoto(_ url: URL?, dismissFullScreen: Bool = false) {
         photoToDelete = nil
         if dismissFullScreen {
@@ -1681,7 +1747,7 @@ struct MoveDestinationView: View {
 
 struct FullScreenMediaPager: View {
     let onDismiss: () -> Void
-    let onDelete: (URL) -> Void
+    let onDelete: (URL) -> Bool
 
     /// 本機副本：刪除後直接切到下一張，不用關掉全螢幕
     @State private var items: [URL]
@@ -1689,8 +1755,9 @@ struct FullScreenMediaPager: View {
     @State private var showDeleteConfirm = false
     @State private var dragOffset: CGSize = .zero
     @State private var isZoomed = false
+    @State private var showDeleteError = false
 
-    init(items: [URL], startURL: URL, onDismiss: @escaping () -> Void, onDelete: @escaping (URL) -> Void) {
+    init(items: [URL], startURL: URL, onDismiss: @escaping () -> Void, onDelete: @escaping (URL) -> Bool) {
         _items = State(initialValue: items.contains(startURL) ? items : [startURL])
         self.onDismiss = onDismiss
         self.onDelete = onDelete
@@ -1734,6 +1801,11 @@ struct FullScreenMediaPager: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("刪除後無法復原。")
+        }
+        .alert("無法刪除", isPresented: $showDeleteError) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("這個項目刪除失敗，仍保留在保險庫中。")
         }
         .onChange(of: currentURL) { _ in
             dragOffset = .zero
@@ -1820,18 +1892,22 @@ struct FullScreenMediaPager: View {
         }
     }
 
+    /// 刪除成功才更新本機清單：移除該項，切到原位置的下一張（刪的是最後一張就切到新的最後一張），清單空了才關閉。
+    /// 先算好新清單與新選取，再一起套用，currentURL 永遠是清單裡存在的項目，不會越界。
     private func deleteCurrent() {
         let url = currentURL
         guard let index = items.firstIndex(of: url) else { return }
-        onDelete(url)
-        var remaining = items
-        remaining.remove(at: index)
-        if remaining.isEmpty {
+        guard onDelete(url) else {
+            showDeleteError = true
+            return
+        }
+        let remaining = PagerDeletion.remaining(after: index, in: items)
+        guard let next = PagerDeletion.nextSelection(afterDeleting: index, remaining: remaining) else {
             onDismiss()
             return
         }
-        currentURL = remaining[min(index, remaining.count - 1)]
         items = remaining
+        currentURL = next
     }
 
     /// 只實際載入目前這一頁與左右各一頁，其餘頁面是空白，避免大量原圖／影片同時佔用記憶體
@@ -1915,6 +1991,7 @@ struct FullScreenPhotoPage: View {
         ZStack {
             if let image = image {
                 ZoomableImageView(
+                    url: url,
                     image: image,
                     isActive: isActive,
                     onZoomChanged: onZoomChanged,
@@ -1954,6 +2031,7 @@ struct FullScreenPhotoPage: View {
 // 放大後水平拖曳變成平移照片。下滑關閉只在比例 = 1 且「往下為主」時才啟動。
 
 struct ZoomableImageView: UIViewRepresentable {
+    let url: URL
     let image: UIImage
     let isActive: Bool
     let onZoomChanged: (Bool) -> Void
@@ -1962,18 +2040,21 @@ struct ZoomableImageView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> ZoomingImageScrollView {
         let view = ZoomingImageScrollView()
+        view.sourceURL = url
         view.image = image
         return view
     }
 
     func updateUIView(_ view: ZoomingImageScrollView, context: Context) {
+        view.sourceURL = url
         view.image = image
         view.onZoomChanged = onZoomChanged
         view.onDismissDragChanged = onDismissDragChanged
         view.onDismissDragEnded = onDismissDragEnded
-        // 滑到別頁時，把旁邊那頁的縮放還原
+        // 滑到別頁時，把旁邊那頁的縮放還原，並釋放放大用的高解析圖
         if !isActive {
             view.resetZoom(animated: false)
+            view.dropSharperImage()
         }
     }
 }
@@ -1993,14 +2074,32 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
     /// 下滑關閉手勢用獨立的 delegate，避免覆寫 UIScrollView 內部對自己捏合／拖曳手勢的處理
     private lazy var dismissPanDelegate = DismissPanDelegate(owner: self)
 
+    /// 放大時用來載入更清楚版本的原檔路徑
+    var sourceURL: URL? {
+        didSet {
+            guard sourceURL != oldValue else { return }
+            originalPixel = nil
+            dropSharperImage()
+        }
+    }
+
+    /// 一般顯示用的圖（最長邊 3072）
     var image: UIImage? {
         didSet {
             guard image !== oldValue else { return }
+            sharperPixel = 0
+            loadGeneration += 1
             imageView.image = image
             lastLayoutSize = .zero
             setNeedsLayout()
         }
     }
+
+    /// 已換上的高解析圖最長邊（0 = 沒有）
+    private var sharperPixel: CGFloat = 0
+    private var originalPixel: CGFloat?
+    private var loadGeneration = 0
+    private var isLoadingSharper = false
 
     var isZoomed: Bool { zoomScale > minimumZoomScale + 0.01 }
 
@@ -2064,6 +2163,51 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         setZoomScale(minimumZoomScale, animated: animated)
     }
 
+    /// 換回一般解析度的圖，釋放記憶體（imageView 的框不變，畫面不會跳）
+    func dropSharperImage() {
+        loadGeneration += 1
+        isLoadingSharper = false
+        guard sharperPixel > 0 else { return }
+        sharperPixel = 0
+        imageView.image = image
+    }
+
+    private var loadedPixel: CGFloat {
+        if sharperPixel > 0 { return sharperPixel }
+        guard let size = image?.size else { return 0 }
+        return max(size.width * (image?.scale ?? 1), size.height * (image?.scale ?? 1))
+    }
+
+    /// 放大停下來後，依放大倍率決定要不要載入更清楚的版本（背景解碼，只給目前這一頁）
+    private func requestSharperImageIfNeeded() {
+        guard let url = sourceURL, !isLoadingSharper, image != nil else { return }
+        if originalPixel == nil {
+            let size = VaultStore.pixelSize(for: url)
+            originalPixel = size.map { max($0.width, $0.height) } ?? 0
+        }
+        let fitted = imageView.bounds.size // 未縮放的框（bounds 不受 zoom transform 影響）
+        guard let target = ZoomResolution.targetPixel(
+            fittedLongestPoints: max(fitted.width, fitted.height),
+            displayScale: traitCollection.displayScale,
+            zoomScale: zoomScale,
+            loadedPixel: loadedPixel,
+            originalPixel: originalPixel ?? 0
+        ) else { return }
+
+        isLoadingSharper = true
+        let generation = loadGeneration
+        Task { @MainActor [weak self] in
+            let sharper = await Task.detached(priority: .userInitiated) {
+                autoreleasepool { VaultStore.fullImage(for: url, maxPixel: target) }
+            }.value
+            guard let self = self, generation == self.loadGeneration else { return }
+            self.isLoadingSharper = false
+            guard let sharper = sharper, self.isZoomed, self.sourceURL == url else { return }
+            self.sharperPixel = max(sharper.size.width, sharper.size.height)
+            self.imageView.image = sharper
+        }
+    }
+
     // MARK: UIScrollViewDelegate
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -2076,7 +2220,12 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         if zoomed != wasZoomed {
             wasZoomed = zoomed
             onZoomChanged?(zoomed)
+            if !zoomed { dropSharperImage() }
         }
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        requestSharperImageIfNeeded()
     }
 
     // MARK: 手勢
