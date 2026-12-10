@@ -8,6 +8,11 @@ struct PaywallView: View {
     /// 有幾個從「照片」App 分享進來、等解鎖後才存入的項目
     var pendingShareCount: Int = 0
 
+    // 明確寫出 init：struct 有 private 屬性時，自動產生的 memberwise init 不能跨檔案呼叫
+    init(pendingShareCount: Int = 0) {
+        self.pendingShareCount = pendingShareCount
+    }
+
     private var headline: String {
         switch purchases.entitlement {
         case .trialExpired:
