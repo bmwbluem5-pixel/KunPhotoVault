@@ -42,6 +42,9 @@
             ReferencedContainer = "container:KunPhotoVault.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
+      <StoreKitConfigurationFileReference
+         identifier = "../../KunPhotoVault.storekit">
+      </StoreKitConfigurationFileReference>
    </LaunchAction>
    <ArchiveAction
       buildConfiguration = "Release"

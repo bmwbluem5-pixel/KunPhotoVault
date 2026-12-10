@@ -16,6 +16,9 @@
 		AA0000070000000000000007 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000070000000000000007 /* ShareViewController.swift */; };
 		AA0000080000000000000008 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BB00000B000000000000000B /* PrivacyInfo.xcprivacy */; };
 		AA0000090000000000000009 /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = BB00000C000000000000000C /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA00000A000000000000000A /* EntitlementPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB00000D000000000000000D /* EntitlementPolicy.swift */; };
+		AA00000B000000000000000B /* PurchaseManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB00000E000000000000000E /* PurchaseManager.swift */; };
+		AA00000C000000000000000C /* PaywallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB00000F000000000000000F /* PaywallView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -55,6 +58,10 @@
 		BB00000A000000000000000A /* KunPhotoVault.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = KunPhotoVault.entitlements; sourceTree = "<group>"; };
 		BB00000B000000000000000B /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BB00000C000000000000000C /* ShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB00000D000000000000000D /* EntitlementPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntitlementPolicy.swift; sourceTree = "<group>"; };
+		BB00000E000000000000000E /* PurchaseManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PurchaseManager.swift; sourceTree = "<group>"; };
+		BB00000F000000000000000F /* PaywallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaywallView.swift; sourceTree = "<group>"; };
+		BB0000100000000000000010 /* KunPhotoVault.storekit */ = {isa = PBXFileReference; lastKnownFileType = text; path = KunPhotoVault.storekit; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -83,6 +90,10 @@
 				BB0000040000000000000004 /* Assets.xcassets */,
 				BB0000050000000000000005 /* PrivacyInfo.xcprivacy */,
 				BB0000060000000000000006 /* VaultShared.swift */,
+				BB00000D000000000000000D /* EntitlementPolicy.swift */,
+				BB00000E000000000000000E /* PurchaseManager.swift */,
+				BB00000F000000000000000F /* PaywallView.swift */,
+				BB0000100000000000000010 /* KunPhotoVault.storekit */,
 				BB00000A000000000000000A /* KunPhotoVault.entitlements */,
 				DD0000030000000000000003 /* ShareExtension */,
 				DD0000020000000000000002 /* Products */,
@@ -213,6 +224,9 @@
 				AA0000010000000000000001 /* KunPhotoVaultApp.swift in Sources */,
 				AA0000020000000000000002 /* ContentView.swift in Sources */,
 				AA0000050000000000000005 /* VaultShared.swift in Sources */,
+				AA00000A000000000000000A /* EntitlementPolicy.swift in Sources */,
+				AA00000B000000000000000B /* PurchaseManager.swift in Sources */,
+				AA00000C000000000000000C /* PaywallView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -1,0 +1,59 @@
+{
+  "identifier": "6F1A2B3C",
+  "nonRenewingSubscriptions": [],
+  "products": [
+    {
+      "displayPrice": "0.0",
+      "familyShareable": false,
+      "internalID": "6F1A2B01",
+      "localizations": [
+        {
+          "description": "免費開始 14 天完整功能試用",
+          "displayName": "14 天免費試用",
+          "locale": "zh_TW"
+        },
+        {
+          "description": "Start a free 14-day trial of all features",
+          "displayName": "14-Day Free Trial",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "com.kunhua.KunPhotoVault.trial14",
+      "referenceName": "14-day free trial",
+      "type": "NonConsumable"
+    },
+    {
+      "displayPrice": "0.99",
+      "familyShareable": false,
+      "internalID": "6F1A2B02",
+      "localizations": [
+        {
+          "description": "一次買斷，永久解鎖新增與匯入照片",
+          "displayName": "完整版解鎖",
+          "locale": "zh_TW"
+        },
+        {
+          "description": "One-time purchase to unlock adding photos forever",
+          "displayName": "Full Unlock",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "com.kunhua.KunPhotoVault.unlock",
+      "referenceName": "Full unlock",
+      "type": "NonConsumable"
+    }
+  ],
+  "settings": {
+    "_applicationInternalID": "6842740520",
+    "_developerTeamID": "",
+    "_failTransactionsEnabled": false,
+    "_locale": "zh_TW",
+    "_storefront": "TWN",
+    "_storeKitErrors": []
+  },
+  "subscriptionGroups": [],
+  "version": {
+    "major": 3,
+    "minor": 0
+  }
+}

@@ -833,6 +833,8 @@ struct ContentView: View {
     @State private var searchText = ""
     @State private var shareInboxMessage: String?
     @State private var isDrainingInbox = false
+    @State private var didAutoShowPaywall = false
+    @ObservedObject private var purchases = PurchaseManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -844,9 +846,16 @@ struct ContentView: View {
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: "搜尋檔名、資料夾或日期"
         )
-        .onAppear { importShareInbox() }
+        .onAppear { refreshEntitlementAndInbox() }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { importShareInbox() }
+            if phase == .active { refreshEntitlementAndInbox() }
+        }
+        .sheet(isPresented: $purchases.isPaywallPresented) {
+            PaywallView(pendingShareCount: purchases.pendingShareCount)
+        }
+        .onChange(of: purchases.entitlement) { newValue in
+            // 剛買斷或開始試用：把等待中的分享項目存進來
+            if newValue.canAddItems { importShareInbox() }
         }
         .alert("已從分享存入", isPresented: shareInboxBinding) {
             Button("好", role: .cancel) {}
@@ -859,8 +868,29 @@ struct ContentView: View {
         Binding(get: { shareInboxMessage != nil }, set: { if !$0 { shareInboxMessage = nil } })
     }
 
-    /// 把 Share Extension 存進 App Group 收件匣的照片／影片搬到保險庫根目錄
+    /// 每次啟動／回前景：更新購買狀態，再決定要不要搬入分享收件匣或顯示試用畫面
+    private func refreshEntitlementAndInbox() {
+        Task { @MainActor in
+            if purchases.products.isEmpty { await purchases.loadProducts() }
+            await purchases.refresh()
+            if purchases.entitlement.canAddItems {
+                importShareInbox()
+            } else {
+                let pending = await Task.detached(priority: .utility) { ShareInbox.pendingCount() }.value
+                purchases.pendingShareCount = pending
+                NotificationCenter.default.post(name: .vaultContentsDidChange, object: nil)
+                // 新使用者或試用到期：每次開啟 App 自動顯示一次試用／買斷畫面（可關閉，照片仍可瀏覽）
+                if !didAutoShowPaywall || pending > 0 {
+                    didAutoShowPaywall = true
+                    purchases.isPaywallPresented = true
+                }
+            }
+        }
+    }
+
+    /// 把 Share Extension 存進 App Group 收件匣的照片／影片搬到保險庫根目錄（需在可新增狀態）
     private func importShareInbox() {
+        guard purchases.entitlement.canAddItems else { return }
         // 啟動時 onAppear 與 scenePhase 可能同時觸發，只跑一次
         guard !isDrainingInbox else { return }
         isDrainingInbox = true
@@ -872,6 +902,7 @@ struct ContentView: View {
             isDrainingInbox = false
             // 每次回到前景都重新掃描目前畫面（檔案也可能由其他方式改變），有搬入時另外提示
             NotificationCenter.default.post(name: .vaultContentsDidChange, object: nil)
+            purchases.pendingShareCount = 0
             guard moved > 0 else { return }
             shareInboxMessage = "從「照片」分享的 \(moved) 個項目已存入「\(appDisplayName)」最上層。"
         }
@@ -908,6 +939,7 @@ struct VaultFolderView: View {
     @State private var showBatchDelete = false
     @State private var photoToDelete: URL?
     @State private var message: String?
+    @ObservedObject private var purchases = PurchaseManager.shared
 
     /// 與系統「照片」類似，所有資料夾共用同一密度，關掉 App 後也會記住
     @AppStorage("vaultGridColumns") private var storedColumns = GridDensity.defaultColumns
@@ -1263,6 +1295,48 @@ struct VaultFolderView: View {
             } else {
                 Button("選取") { enterSelection() }
                     .disabled(allItems.isEmpty || isImporting || isSearchActive)
+                if purchases.entitlement.canAddItems {
+                    importPicker
+                } else {
+                    // 試用到期或尚未開始試用：按「＋」改成顯示試用／買斷畫面
+                    Button {
+                        purchases.isPaywallPresented = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("匯入照片或影片（需要解鎖）")
+                }
+                Menu {
+                    Button {
+                        newFolderName = ""
+                        showNewFolder = true
+                    } label: {
+                        Label("新增資料夾", systemImage: "folder.badge.plus")
+                    }
+                    Button {
+                        purchases.isPaywallPresented = true
+                    } label: {
+                        Label(purchaseMenuTitle, systemImage: "lock.open")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+    }
+
+    private var purchaseMenuTitle: String {
+        switch purchases.entitlement {
+        case .trial(let expires):
+            return "試用剩 \(EntitlementPolicy.daysRemaining(until: expires, now: Date())) 天・買斷／恢復購買"
+        case .grandfathered, .unlocked:
+            return "已解鎖完整版"
+        default:
+            return "免費試用／買斷／恢復購買"
+        }
+    }
+
+    private var importPicker: some View {
                 PhotosPicker(
                     selection: $selectedItems,
                     maxSelectionCount: nil, // nil = 不限張數（Build 1 為 10 張）
@@ -1277,18 +1351,7 @@ struct VaultFolderView: View {
                     }
                 }
                 .disabled(isImporting)
-                Menu {
-                    Button {
-                        newFolderName = ""
-                        showNewFolder = true
-                    } label: {
-                        Label("新增資料夾", systemImage: "folder.badge.plus")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-            }
-        }
+                .accessibilityLabel("匯入照片或影片")
     }
 
     /// 用 safeAreaInset 自訂底部工具列，避免 iOS 16 NavigationStack 的 .toolbar(..., for: .bottomBar) 有時不會出現

@@ -11,8 +11,8 @@ workflows:
         - ios_signing   # holds secure CERTIFICATE_PRIVATE_KEY_B64 (fixed distribution cert key)
       vars:
         BUNDLE_ID: com.kunhua.KunPhotoVault
-        # 1.1 Share Extension (FLAGGED: needs Kun Hua's approval + Apple Developer portal setup first;
-        # see notes below. Main app bundle id above must never change.)
+        # 1.1 Share Extension (approved by Kun Hua; needs the Apple Developer portal setup below
+        # before the first 1.1 build). Main app bundle id above must never change.
         SHARE_EXT_BUNDLE_ID: com.kunhua.KunPhotoVault.ShareExtension
         APP_STORE_APPLE_ID: 6842740520
         XCODE_PROJECT: KunPhotoVault.xcodeproj
@@ -25,6 +25,11 @@ workflows:
           include: true
           source: true
     scripts:
+      - name: Entitlement logic unit tests (trial / unlock / 1.0 grandfathering)
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR/LogicTests"
+          swift test
       - name: Initialize keychain and create/fetch App Store signing files
         script: |
           set -e
@@ -45,8 +50,8 @@ workflows:
             --type IOS_APP_STORE \
             --create \
             --certificate-key=@file:/tmp/ios_dist_cert.key
-          # FLAGGED (1.1 Share Extension): a second App Store profile for the extension.
-          # Before the first 1.1 build, in the Apple Developer portal (with Kun Hua's approval):
+          # 1.1 Share Extension: a second App Store profile for the extension.
+          # Before the first 1.1 build, in the Apple Developer portal:
           #   1) create App Group  group.com.kunhua.KunPhotoVault
           #   2) enable App Groups on App ID com.kunhua.KunPhotoVault and assign that group
           #   3) register App ID com.kunhua.KunPhotoVault.ShareExtension with App Groups (same group)

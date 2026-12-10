@@ -295,6 +295,15 @@ enum ShareInbox {
     /// 回傳搬進 destination 的檔案數。只搬已完成（非 .partial、非隱藏）的照片／影片檔。
     /// 永不遺失：同一磁碟區先用 moveItem（系統層級的改名，原子操作，不會有一半的狀態）；
     /// 若改名失敗，改用「複製 → 核對大小 → 才刪收件匣原檔」，核對不過就刪掉複本、原檔留在收件匣下次再試。
+    /// 收件匣中已完成、等待搬入的照片／影片數（試用到期未買斷時，檔案先留在收件匣，不會遺失）
+    static func pendingCount() -> Int {
+        guard let inbox = inboxURL(),
+              let files = try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        return files.filter { VaultFormats.isMediaFile($0) }.count
+    }
+
     static func drain(into destination: URL) -> Int {
         guard let inbox = inboxURL() else { return 0 }
         cleanupStale(in: inbox)
