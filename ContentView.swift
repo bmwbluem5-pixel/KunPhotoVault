@@ -1841,6 +1841,53 @@ struct MoveDestinationView: View {
     }
 }
 
+// MARK: - 全螢幕大圖快取與預載（左右滑動時，相鄰頁面的圖要先在背景解碼好）
+
+/// 已解碼的全螢幕圖（最長邊 3072）。只放目前頁面前後各 2 張；NSCache 在記憶體吃緊時會自動丟棄。
+/// 目的：滑動換頁時，新進入視窗的頁面直接拿現成的圖，不必在換頁當下才解碼、也不會閃出轉圈圈。
+final class FullImageCache {
+    static let shared = FullImageCache()
+
+    private let cache = NSCache<NSURL, UIImage>()
+    private let lock = NSLock()
+    private var inFlight = Set<URL>()
+
+    private init() {
+        cache.countLimit = 6
+        cache.totalCostLimit = 200 * 1024 * 1024 // 約 200MB 的解碼後像素
+    }
+
+    func cached(_ url: URL) -> UIImage? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    func store(_ image: UIImage, for url: URL) {
+        let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+        cache.setObject(image, forKey: url as NSURL, cost: cost)
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+
+    /// 背景預載（低優先權，不碰主執行緒）；已有快取或正在載入就略過
+    func prefetch(_ urls: [URL]) {
+        for url in urls where !VaultStore.isVideo(url) && cached(url) == nil {
+            lock.lock()
+            let started = inFlight.insert(url).inserted
+            lock.unlock()
+            guard started else { continue }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let image = autoreleasepool { VaultStore.fullImage(for: url) }
+                if let image = image { self?.store(image, for: url) }
+                self?.lock.lock()
+                self?.inFlight.remove(url)
+                self?.lock.unlock()
+            }
+        }
+    }
+}
+
 // MARK: - 全螢幕檢視（照片＋影片混合，可左右滑動切換、捏合縮放、分享，下滑關閉）
 
 struct FullScreenMediaPager: View {
@@ -1913,14 +1960,29 @@ struct FullScreenMediaPager: View {
         } message: {
             Text("這個項目刪除失敗，仍保留在保險庫中。")
         }
+        .onAppear { prefetchNeighbors() }
         .onChange(of: currentURL) { _ in
-            dragOffset = .zero
-            isZoomed = false
+            // 換頁過程中只在值真的改變時才寫狀態，避免多餘的整個畫面重算打斷 TabView 的滑動
+            if dragOffset != .zero { dragOffset = .zero }
+            if isZoomed { isZoomed = false }
+            prefetchNeighbors()
         }
         .onDisappear {
+            FullImageCache.shared.removeAll()
             // 讓其他 App（例如音樂）在離開全螢幕後可以恢復播放
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
+    }
+
+    /// 在背景先解碼目前頁面前後各 2 張（左右滑動時下一張已經準備好）
+    private func prefetchNeighbors() {
+        guard let index = items.firstIndex(of: currentURL) else { return }
+        let lower = max(0, index - 2)
+        let upper = min(items.count - 1, index + 2)
+        guard lower <= upper else { return }
+        // 先預載前進方向最近的，再預載其他
+        let order = (lower...upper).filter { $0 != index }.sorted { abs($0 - index) < abs($1 - index) }
+        FullImageCache.shared.prefetch(order.map { items[$0] })
     }
 
     private func topBar(currentIndex: Int) -> some View {
@@ -2034,7 +2096,8 @@ struct FullScreenMediaPager: View {
                     },
                     onDismissDragChanged: { y in
                         guard !showDeleteConfirm else { return }
-                        dragOffset = CGSize(width: 0, height: max(0, y))
+                        let next = CGSize(width: 0, height: max(0, y))
+                        if next != dragOffset { dragOffset = next }
                     },
                     onDismissDragEnded: { y, predictedY, x in
                         finishDismissDrag(translationY: y, predictedEndY: predictedY, translationX: x)
@@ -2095,6 +2158,20 @@ struct FullScreenPhotoPage: View {
     @State private var image: UIImage?
     @State private var failed = false
 
+    init(url: URL,
+         isActive: Bool,
+         onZoomChanged: @escaping (Bool) -> Void,
+         onDismissDragChanged: @escaping (CGFloat) -> Void,
+         onDismissDragEnded: @escaping (CGFloat, CGFloat, CGFloat) -> Void) {
+        self.url = url
+        self.isActive = isActive
+        self.onZoomChanged = onZoomChanged
+        self.onDismissDragChanged = onDismissDragChanged
+        self.onDismissDragEnded = onDismissDragEnded
+        // 新進入視窗的頁面如果已經預載好，第一個畫面就直接有圖
+        _image = State(initialValue: FullImageCache.shared.cached(url))
+    }
+
     var body: some View {
         ZStack {
             if let image = image {
@@ -2124,9 +2201,15 @@ struct FullScreenPhotoPage: View {
         .contentShape(Rectangle())
         .task(id: url) {
             let target = url
+            if let hit = FullImageCache.shared.cached(target) {
+                if image !== hit { image = hit }
+                failed = false
+                return
+            }
             let loaded = await Task.detached(priority: .userInitiated) {
-                VaultStore.fullImage(for: target)
+                autoreleasepool { VaultStore.fullImage(for: target) }
             }.value
+            if let loaded = loaded { FullImageCache.shared.store(loaded, for: target) }
             image = loaded
             failed = (loaded == nil)
         }
