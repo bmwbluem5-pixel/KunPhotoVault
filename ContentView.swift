@@ -1843,18 +1843,28 @@ struct MoveDestinationView: View {
 
 // MARK: - 全螢幕大圖快取與預載（左右滑動時，相鄰頁面的圖要先在背景解碼好）
 
-/// 已解碼的全螢幕圖（最長邊 3072）。只放目前頁面前後各 2 張；NSCache 在記憶體吃緊時會自動丟棄。
-/// 目的：滑動換頁時，新進入視窗的頁面直接拿現成的圖，不必在換頁當下才解碼、也不會閃出轉圈圈。
+/// 已解碼、縮到「螢幕大小」的全螢幕圖。只放目前頁面附近幾張；NSCache 在記憶體吃緊時會自動丟棄。
+/// 解碼一律在背景佇列（ImageIO 縮圖解碼＋preparingForDisplay），主執行緒只負責把現成的圖放上去。
 final class FullImageCache {
     static let shared = FullImageCache()
 
     private let cache = NSCache<NSURL, UIImage>()
     private let lock = NSLock()
-    private var inFlight = Set<URL>()
+    /// 正在解碼的檔案與等待結果的 completion（同一張不會重複解碼）
+    private var waiters: [URL: [(UIImage?) -> Void]] = [:]
+    private let decodeQueue = DispatchQueue(label: "KunPhotoVault.FullImageDecode", qos: .userInitiated, attributes: .concurrent)
+
+    /// 一般顯示用的最長邊（像素）。由全螢幕元件依螢幕實際像素設定，不會大於 ZoomResolution.basePixel。
+    /// 例：iPhone Pro Max 為 2796；比原本固定 3072 少一些像素，更重要的是不再比螢幕大很多。
+    private var _displayPixel: CGFloat = 2796
+    var displayPixel: CGFloat {
+        get { lock.lock(); defer { lock.unlock() }; return _displayPixel }
+        set { lock.lock(); _displayPixel = newValue; lock.unlock() }
+    }
 
     private init() {
-        cache.countLimit = 6
-        cache.totalCostLimit = 200 * 1024 * 1024 // 約 200MB 的解碼後像素
+        cache.countLimit = 7
+        cache.totalCostLimit = 160 * 1024 * 1024 // 約 160MB 的解碼後像素
     }
 
     func cached(_ url: URL) -> UIImage? {
@@ -1870,25 +1880,67 @@ final class FullImageCache {
         cache.removeAllObjects()
     }
 
-    /// 背景預載（低優先權，不碰主執行緒）；已有快取或正在載入就略過
+    /// 取圖：有快取就同步回傳（在主執行緒呼叫 completion 之前就回傳），沒有就排入背景解碼，完成後在主執行緒呼叫 completion。
+    /// 回傳值：快取命中時的圖（命中時不會再呼叫 completion）。
+    @discardableResult
+    func image(for url: URL, completion: ((UIImage?) -> Void)?) -> UIImage? {
+        if let hit = cached(url) { return hit }
+        enqueue(url, completion: completion)
+        return nil
+    }
+
+    /// 背景預載；已有快取或正在解碼就略過
     func prefetch(_ urls: [URL]) {
         for url in urls where !VaultStore.isVideo(url) && cached(url) == nil {
-            lock.lock()
-            let started = inFlight.insert(url).inserted
-            lock.unlock()
-            guard started else { continue }
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let image = autoreleasepool { VaultStore.fullImage(for: url) }
-                if let image = image { self?.store(image, for: url) }
-                self?.lock.lock()
-                self?.inFlight.remove(url)
-                self?.lock.unlock()
+            enqueue(url, completion: nil)
+        }
+    }
+
+    private func enqueue(_ url: URL, completion: ((UIImage?) -> Void)?) {
+        lock.lock()
+        let alreadyRunning = waiters[url] != nil
+        var list = waiters[url] ?? []
+        if let completion = completion { list.append(completion) }
+        waiters[url] = list
+        let maxPixel = _displayPixel
+        lock.unlock()
+        guard !alreadyRunning else { return }
+
+        decodeQueue.async { [weak self] in
+            let image: UIImage? = autoreleasepool { () -> UIImage? in
+                guard let decoded = VaultStore.fullImage(for: url, maxPixel: maxPixel) else { return nil }
+                // 先在背景把點陣圖準備成可直接上螢幕的格式，避免第一次顯示時在主執行緒／render 時再轉換
+                return decoded.preparingForDisplay() ?? decoded
+            }
+            guard let self = self else { return }
+            if let image = image { self.store(image, for: url) }
+            self.lock.lock()
+            let callbacks = self.waiters.removeValue(forKey: url) ?? []
+            self.lock.unlock()
+            guard !callbacks.isEmpty else { return }
+            DispatchQueue.main.async {
+                callbacks.forEach { $0(image) }
             }
         }
+    }
+
+    /// 依目前螢幕算出一般顯示的最長邊像素（主執行緒）
+    @MainActor
+    static func screenLongestPixel(for view: UIView?) -> CGFloat {
+        let screen = view?.window?.windowScene?.screen
+            ?? UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
+        guard let native = screen?.nativeBounds.size, native.width > 0, native.height > 0 else { return 2796 }
+        let longest = max(native.width, native.height)
+        return min(max(longest, 1024), ZoomResolution.basePixel)
     }
 }
 
 // MARK: - 全螢幕檢視（照片＋影片混合，可左右滑動切換、捏合縮放、分享，下滑關閉）
+//
+// 1.1 (8) 起不再用 SwiftUI TabView(.page)：翻頁改由 UIKit 的 UIPageViewController 負責。
+// - 目前是第幾頁「只」由 UIKit 決定；換頁完成後單向通知 SwiftUI（只更新頁碼、分享、刪除用的 currentURL）。
+// - SwiftUI 不會反過來設定頁面，唯一例外是刪除後清單改變，這時直接換成指定頁（不會連跳）。
+// - 每次換頁都是使用者手指帶動的原生滑動動畫；SwiftUI 重畫不會打斷 UIKit 的滑動。
 
 struct FullScreenMediaPager: View {
     let onDismiss: () -> Void
@@ -1896,10 +1948,11 @@ struct FullScreenMediaPager: View {
 
     /// 本機副本：刪除後直接切到下一張，不用關掉全螢幕
     @State private var items: [URL]
+    /// 目前顯示的項目：由 UIKit 翻頁元件單向回報（頁碼、分享、刪除用）
     @State private var currentURL: URL
     @State private var showDeleteConfirm = false
-    @State private var dragOffset: CGSize = .zero
-    @State private var isZoomed = false
+    /// 下滑關閉時往下的距離（只用來淡化背景與上方按鈕；照片本身的位移由 UIKit 處理）
+    @State private var dragY: CGFloat = 0
     @State private var showDeleteError = false
     @State private var topSafeInset: CGFloat = ScreenSafeArea.topInset()
 
@@ -1911,7 +1964,7 @@ struct FullScreenMediaPager: View {
     }
 
     private var dragOpacity: Double {
-        FullScreenDismiss.backgroundOpacity(translationY: dragOffset.height)
+        FullScreenDismiss.backgroundOpacity(translationY: dragY)
     }
 
     private var currentIsVideo: Bool { VaultStore.isVideo(currentURL) }
@@ -1927,20 +1980,27 @@ struct FullScreenMediaPager: View {
                 .opacity(dragOpacity)
                 .ignoresSafeArea()
 
-            // 照片與影片依照片牆（或搜尋結果）的順序排成同一串，左右滑動切換
-            TabView(selection: $currentURL) {
-                ForEach(Array(items.enumerated()), id: \.element) { index, url in
-                    page(for: url, index: index, currentIndex: currentIndex)
-                        .tag(url)
+            // 照片與影片依照片牆（或搜尋結果）的順序排成同一串，左右滑動切換（UIKit 翻頁）
+            MediaPagerRepresentable(
+                items: items,
+                currentURL: currentURL,
+                onPageChanged: { url in
+                    if url != currentURL { currentURL = url }
+                },
+                onDismissDragChanged: { y in
+                    guard !showDeleteConfirm else { return }
+                    let next = max(0, y)
+                    if next != dragY { dragY = next }
+                },
+                onDismissDragEnded: { y, predictedY, x in
+                    finishDismissDrag(translationY: y, predictedEndY: predictedY, translationX: x)
                 }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+            )
             .ignoresSafeArea()
-            .offset(y: dragOffset.height)
 
             topBar(currentIndex: currentIndex)
                 .opacity(dragOpacity)
-                .allowsHitTesting(dragOffset == .zero)
+                .allowsHitTesting(dragY == 0)
         }
         .background(
             GeometryReader { geo in
@@ -1960,13 +2020,6 @@ struct FullScreenMediaPager: View {
         } message: {
             Text("這個項目刪除失敗，仍保留在保險庫中。")
         }
-        .onAppear { prefetchNeighbors() }
-        .onChange(of: currentURL) { _ in
-            // 換頁過程中只在值真的改變時才寫狀態，避免多餘的整個畫面重算打斷 TabView 的滑動
-            if dragOffset != .zero { dragOffset = .zero }
-            if isZoomed { isZoomed = false }
-            prefetchNeighbors()
-        }
         .onDisappear {
             FullImageCache.shared.removeAll()
             // 讓其他 App（例如音樂）在離開全螢幕後可以恢復播放
@@ -1974,20 +2027,9 @@ struct FullScreenMediaPager: View {
         }
     }
 
-    /// 在背景先解碼目前頁面前後各 2 張（左右滑動時下一張已經準備好）
-    private func prefetchNeighbors() {
-        guard let index = items.firstIndex(of: currentURL) else { return }
-        let lower = max(0, index - 2)
-        let upper = min(items.count - 1, index + 2)
-        guard lower <= upper else { return }
-        // 先預載前進方向最近的，再預載其他
-        let order = (lower...upper).filter { $0 != index }.sorted { abs($0 - index) < abs($1 - index) }
-        FullImageCache.shared.prefetch(order.map { items[$0] })
-    }
-
     private func topBar(currentIndex: Int) -> some View {
         VStack {
-            // 避開瀏海／Dynamic Island／橫向狀態列（背景與 TabView 使用 ignoresSafeArea，按鈕列必須自己加 inset）
+            // 避開瀏海／Dynamic Island／橫向狀態列（背景與翻頁元件使用 ignoresSafeArea，按鈕列必須自己加 inset）
             HStack(spacing: 0) {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark.circle.fill")
@@ -2063,7 +2105,7 @@ struct FullScreenMediaPager: View {
     }
 
     /// 刪除成功才更新本機清單：移除該項，切到原位置的下一張（刪的是最後一張就切到新的最後一張），清單空了才關閉。
-    /// 先算好新清單與新選取，再一起套用，currentURL 永遠是清單裡存在的項目，不會越界。
+    /// 先算好新清單與新選取，再一起套用；翻頁元件看到清單改變，才會直接換到 currentURL 那一頁。
     private func deleteCurrent() {
         let url = currentURL
         guard let index = items.firstIndex(of: url) else { return }
@@ -2080,38 +2122,8 @@ struct FullScreenMediaPager: View {
         currentURL = next
     }
 
-    /// 只實際載入目前這一頁與左右各一頁，其餘頁面是空白，避免大量原圖／影片同時佔用記憶體
-    @ViewBuilder
-    private func page(for url: URL, index: Int, currentIndex: Int) -> some View {
-        if abs(index - currentIndex) <= 1 {
-            if VaultStore.isVideo(url) {
-                FullScreenVideoPage(url: url, isActive: url == currentURL, topChrome: topSafeInset + 52)
-                    .simultaneousGesture(swiftUIDismissDrag)
-            } else {
-                FullScreenPhotoPage(
-                    url: url,
-                    isActive: url == currentURL,
-                    onZoomChanged: { zoomed in
-                        if url == currentURL { isZoomed = zoomed }
-                    },
-                    onDismissDragChanged: { y in
-                        guard !showDeleteConfirm else { return }
-                        let next = CGSize(width: 0, height: max(0, y))
-                        if next != dragOffset { dragOffset = next }
-                    },
-                    onDismissDragEnded: { y, predictedY, x in
-                        finishDismissDrag(translationY: y, predictedEndY: predictedY, translationX: x)
-                    }
-                )
-            }
-        } else {
-            Color.clear
-        }
-    }
-
     private func finishDismissDrag(translationY: CGFloat, predictedEndY: CGFloat, translationX: CGFloat) {
-        guard !showDeleteConfirm else { return }
-        let shouldClose = FullScreenDismiss.shouldDismiss(
+        let shouldClose = !showDeleteConfirm && FullScreenDismiss.shouldDismiss(
             translationY: translationY,
             predictedEndY: predictedEndY,
             translationX: translationX
@@ -2120,135 +2132,396 @@ struct FullScreenMediaPager: View {
             onDismiss()
         } else {
             withAnimation(.interactiveSpring()) {
-                dragOffset = .zero
+                dragY = 0
             }
         }
-    }
-
-    /// 影片頁用的下滑關閉（照片頁改由縮放元件內的 UIKit 手勢處理，才不會跟捏合／左右換頁打架）
-    private var swiftUIDismissDrag: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                guard !showDeleteConfirm else { return }
-                let t = value.translation
-                if t.height > 0 && t.height > abs(t.width) {
-                    dragOffset = CGSize(width: 0, height: t.height)
-                } else if dragOffset != .zero {
-                    dragOffset = .zero
-                }
-            }
-            .onEnded { value in
-                finishDismissDrag(
-                    translationY: value.translation.height,
-                    predictedEndY: value.predictedEndTranslation.height,
-                    translationX: value.translation.width
-                )
-            }
     }
 }
 
-/// 全螢幕單張照片（HEIC／HEIF／JPEG／PNG 都用 ImageIO 解碼），可捏合／雙擊縮放
-struct FullScreenPhotoPage: View {
-    let url: URL
-    let isActive: Bool
-    let onZoomChanged: (Bool) -> Void
+// MARK: - UIKit 翻頁元件（UIPageViewController）
+
+/// SwiftUI 包裝：只把「清單」交給 UIKit；目前頁由 UIKit 擁有，換頁完成後單向回報。
+struct MediaPagerRepresentable: UIViewControllerRepresentable {
+    let items: [URL]
+    let currentURL: URL
+    let onPageChanged: (URL) -> Void
     let onDismissDragChanged: (CGFloat) -> Void
     let onDismissDragEnded: (CGFloat, CGFloat, CGFloat) -> Void
 
-    @State private var image: UIImage?
-    @State private var failed = false
-
-    init(url: URL,
-         isActive: Bool,
-         onZoomChanged: @escaping (Bool) -> Void,
-         onDismissDragChanged: @escaping (CGFloat) -> Void,
-         onDismissDragEnded: @escaping (CGFloat, CGFloat, CGFloat) -> Void) {
-        self.url = url
-        self.isActive = isActive
-        self.onZoomChanged = onZoomChanged
-        self.onDismissDragChanged = onDismissDragChanged
-        self.onDismissDragEnded = onDismissDragEnded
-        // 新進入視窗的頁面如果已經預載好，第一個畫面就直接有圖
-        _image = State(initialValue: FullImageCache.shared.cached(url))
+    func makeUIViewController(context: Context) -> MediaPagerController {
+        let controller = MediaPagerController(items: items, startURL: currentURL)
+        apply(to: controller)
+        return controller
     }
 
-    var body: some View {
-        ZStack {
+    func updateUIViewController(_ controller: MediaPagerController, context: Context) {
+        apply(to: controller)
+        // 只有清單改變（刪除）才會影響 UIKit 的頁面；單純換頁的回報不會被送回去，避免「設兩次 → 連跳兩頁」
+        controller.replaceItemsIfChanged(items, current: currentURL)
+    }
+
+    private func apply(to controller: MediaPagerController) {
+        controller.onPageChanged = onPageChanged
+        controller.onDismissDragChanged = onDismissDragChanged
+        controller.onDismissDragEnded = onDismissDragEnded
+    }
+}
+
+/// 每一頁（照片或影片）共同的介面
+protocol MediaPageContent: UIViewController {
+    var url: URL { get }
+    /// 成為目前頁／離開目前頁（離開時照片還原縮放、影片暫停）
+    func setActive(_ active: Bool)
+}
+
+final class MediaPagerController: UIPageViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    private(set) var items: [URL]
+    private(set) var currentURL: URL
+
+    var onPageChanged: ((URL) -> Void)?
+    var onDismissDragChanged: ((CGFloat) -> Void)?
+    var onDismissDragEnded: ((CGFloat, CGFloat, CGFloat) -> Void)?
+
+    /// UIPageViewController 內部負責左右滑動的 UIScrollView（下滑關閉時暫停它）
+    private weak var pagingScrollView: UIScrollView?
+
+    init(items: [URL], startURL: URL) {
+        self.items = items.isEmpty ? [startURL] : items
+        self.currentURL = startURL
+        super.init(transitionStyle: .scroll,
+                   navigationOrientation: .horizontal,
+                   options: [.interPageSpacing: 16])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        dataSource = self
+        delegate = self
+        pagingScrollView = view.subviews.compactMap { $0 as? UIScrollView }.first
+        FullImageCache.shared.displayPixel = FullImageCache.screenLongestPixel(for: view)
+        let first = makePage(for: currentURL)
+        setViewControllers([first as UIViewController], direction: .forward, animated: false)
+        first.setActive(true)
+        prefetchNeighbors()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 有 window 之後再以實際螢幕校正一次
+        FullImageCache.shared.displayPixel = FullImageCache.screenLongestPixel(for: view)
+    }
+
+    // MARK: 清單改變（刪除）
+
+    func replaceItemsIfChanged(_ newItems: [URL], current: URL) {
+        guard newItems != items, !newItems.isEmpty else { return }
+        items = newItems
+        let target = newItems.contains(current) ? current : newItems[0]
+        currentURL = target
+        (viewControllers ?? []).compactMap { $0 as? MediaPageContent }.forEach { $0.setActive(false) }
+        let page = makePage(for: target)
+        setViewControllers([page as UIViewController], direction: .forward, animated: false)
+        page.setActive(true)
+        prefetchNeighbors()
+    }
+
+    // MARK: 頁面建立
+
+    private func makePage(for url: URL) -> MediaPageContent {
+        if VaultStore.isVideo(url) {
+            let page = VideoPageController(url: url)
+            page.pager = self
+            return page
+        }
+        let page = PhotoPageController(url: url)
+        page.pager = self
+        return page
+    }
+
+    private func index(of controller: UIViewController) -> Int? {
+        guard let page = controller as? MediaPageContent else { return nil }
+        return items.firstIndex(of: page.url)
+    }
+
+    // MARK: UIPageViewControllerDataSource
+
+    func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
+        guard let i = index(of: viewController), i > 0 else { return nil }
+        return makePage(for: items[i - 1])
+    }
+
+    func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
+        guard let i = index(of: viewController), i + 1 < items.count else { return nil }
+        return makePage(for: items[i + 1])
+    }
+
+    // MARK: UIPageViewControllerDelegate
+
+    func pageViewController(_ pageViewController: UIPageViewController,
+                            didFinishAnimating finished: Bool,
+                            previousViewControllers: [UIViewController],
+                            transitionCompleted completed: Bool) {
+        // 以「實際顯示中的頁」為準（快速連續滑動時也不會累加或少算）
+        guard let page = viewControllers?.first as? MediaPageContent else { return }
+        for previous in previousViewControllers where previous !== page {
+            (previous as? MediaPageContent)?.setActive(false)
+        }
+        page.setActive(true)
+        guard page.url != currentURL else { return }
+        currentURL = page.url
+        prefetchNeighbors()
+        onPageChanged?(page.url) // 單向回報給 SwiftUI
+    }
+
+    /// 背景先解碼目前頁面前後各 2 張（最近的先）
+    private func prefetchNeighbors() {
+        guard let index = items.firstIndex(of: currentURL) else { return }
+        let order = [index + 1, index - 1, index + 2, index - 2].filter { items.indices.contains($0) }
+        FullImageCache.shared.prefetch(order.map { items[$0] })
+    }
+
+    // MARK: 下滑關閉（由頁面上的手勢呼叫）
+
+    fileprivate func dismissPanBegan() {
+        // 下滑關閉進行中不要同時左右翻頁
+        pagingScrollView?.isScrollEnabled = false
+    }
+
+    fileprivate func dismissPanChanged(_ translationY: CGFloat) {
+        let y = max(0, translationY)
+        view.transform = CGAffineTransform(translationX: 0, y: y)
+        onDismissDragChanged?(y)
+    }
+
+    fileprivate func dismissPanEnded(translationY: CGFloat, predictedEndY: CGFloat, translationX: CGFloat) {
+        pagingScrollView?.isScrollEnabled = true
+        let willClose = FullScreenDismiss.shouldDismiss(
+            translationY: translationY,
+            predictedEndY: predictedEndY,
+            translationX: translationX
+        )
+        if !willClose {
+            UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0,
+                           options: [.allowUserInteraction, .beginFromCurrentState]) {
+                self.view.transform = .identity
+            }
+        }
+        onDismissDragEnded?(translationY, predictedEndY, translationX)
+    }
+}
+
+/// 下滑關閉手勢：只有「往下為主」才開始；不和外層左右翻頁同時辨識（之前的版本允許同時辨識，
+/// 左右滑時只要帶一點往下，就會一邊翻頁一邊改 SwiftUI 狀態，造成跳頁、灰底、按鈕變半透明）。
+final class VerticalDismissPan: NSObject, UIGestureRecognizerDelegate {
+    let recognizer = UIPanGestureRecognizer()
+    var canBegin: () -> Bool = { true }
+    var onBegan: (() -> Void)?
+    var onChanged: ((CGFloat) -> Void)?
+    var onEnded: ((CGFloat, CGFloat, CGFloat) -> Void)?
+    private weak var hostView: UIView?
+
+    init(attachTo view: UIView) {
+        hostView = view
+        super.init()
+        recognizer.addTarget(self, action: #selector(handle(_:)))
+        recognizer.delegate = self
+        recognizer.maximumNumberOfTouches = 1
+        view.addGestureRecognizer(recognizer)
+    }
+
+    @objc private func handle(_ pan: UIPanGestureRecognizer) {
+        let translation = pan.translation(in: nil)
+        switch pan.state {
+        case .began:
+            onBegan?()
+            onChanged?(translation.y)
+        case .changed:
+            onChanged?(translation.y)
+        case .ended, .cancelled, .failed:
+            let velocity = pan.velocity(in: nil)
+            // 約略換算 SwiftUI predictedEndTranslation（以目前速度再滑 0.25 秒）
+            let predictedY = translation.y + velocity.y * 0.25
+            onEnded?(translation.y, predictedY, translation.x)
+        default:
+            break
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === recognizer, canBegin() else { return false }
+        let t = recognizer.translation(in: hostView)
+        let v = recognizer.velocity(in: hostView)
+        // 明確往下為主（垂直至少是水平的 1.3 倍）才開始
+        if t.y != 0 || t.x != 0 {
+            return t.y > 0 && t.y > abs(t.x) * 1.3
+        }
+        return v.y > 0 && v.y > abs(v.x) * 1.3
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        // 外層翻頁（其他 UIScrollView 的拖曳）一律不同時；自己這一頁的捏合／點兩下可以同時
+        if let scrollView = otherGestureRecognizer.view as? UIScrollView, scrollView !== hostView {
+            return false
+        }
+        return otherGestureRecognizer.view === hostView
+    }
+
+    /// 外層翻頁的拖曳要等這個手勢判定「不是往下」才開始：往下滑時不會先被翻頁搶走，
+    /// 左右滑時這個手勢一移動就判定失敗，翻頁幾乎沒有延遲。
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let scrollView = otherGestureRecognizer.view as? UIScrollView, scrollView !== hostView else { return false }
+        return otherGestureRecognizer === scrollView.panGestureRecognizer
+    }
+}
+
+/// 全螢幕單張照片頁：UIScrollView 捏合／雙擊縮放；圖在背景解碼成螢幕大小
+final class PhotoPageController: UIViewController, MediaPageContent {
+    let url: URL
+    weak var pager: MediaPagerController?
+
+    private let zoomView = ZoomingImageScrollView()
+    private let spinner = UIActivityIndicatorView(style: .large)
+    private let failureLabel = UILabel()
+    private var dismissPan: VerticalDismissPan?
+
+    init(url: URL) {
+        self.url = url
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+
+        zoomView.frame = view.bounds
+        zoomView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        zoomView.sourceURL = url
+        view.addSubview(zoomView)
+
+        spinner.color = .white
+        spinner.hidesWhenStopped = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(spinner)
+
+        failureLabel.text = "⚠︎\n無法開啟這張照片"
+        failureLabel.numberOfLines = 0
+        failureLabel.textAlignment = .center
+        failureLabel.textColor = UIColor.white.withAlphaComponent(0.7)
+        failureLabel.font = .preferredFont(forTextStyle: .subheadline)
+        failureLabel.isHidden = true
+        failureLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(failureLabel)
+
+        NSLayoutConstraint.activate([
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            failureLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            failureLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
+
+        let pan = VerticalDismissPan(attachTo: zoomView)
+        pan.canBegin = { [weak self] in !(self?.zoomView.isZoomed ?? true) }
+        pan.onBegan = { [weak self] in self?.pager?.dismissPanBegan() }
+        pan.onChanged = { [weak self] y in self?.pager?.dismissPanChanged(y) }
+        pan.onEnded = { [weak self] y, predicted, x in
+            self?.pager?.dismissPanEnded(translationY: y, predictedEndY: predicted, translationX: x)
+        }
+        dismissPan = pan
+
+        loadImage()
+    }
+
+    private func loadImage() {
+        let target = url
+        if let hit = FullImageCache.shared.image(for: target, completion: { [weak self] image in
+            guard let self = self, self.url == target else { return }
+            self.spinner.stopAnimating()
             if let image = image {
-                ZoomableImageView(
-                    url: url,
-                    image: image,
-                    isActive: isActive,
-                    onZoomChanged: onZoomChanged,
-                    onDismissDragChanged: onDismissDragChanged,
-                    onDismissDragEnded: onDismissDragEnded
-                )
-                .ignoresSafeArea()
-            } else if failed {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 32))
-                    Text("無法開啟這張照片")
-                        .font(.subheadline)
-                }
-                .foregroundColor(.white.opacity(0.7))
+                self.zoomView.image = image
             } else {
-                ProgressView()
-                    .tint(.white)
+                self.failureLabel.isHidden = false
             }
+        }) {
+            zoomView.image = hit
+        } else {
+            spinner.startAnimating()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .task(id: url) {
-            let target = url
-            if let hit = FullImageCache.shared.cached(target) {
-                if image !== hit { image = hit }
-                failed = false
-                return
-            }
-            let loaded = await Task.detached(priority: .userInitiated) {
-                autoreleasepool { VaultStore.fullImage(for: target) }
-            }.value
-            if let loaded = loaded { FullImageCache.shared.store(loaded, for: target) }
-            image = loaded
-            failed = (loaded == nil)
+    }
+
+    func setActive(_ active: Bool) {
+        guard isViewLoaded else { return }
+        if !active {
+            // 滑到別頁時，把這頁的縮放還原，並釋放放大用的高解析圖
+            zoomView.resetZoom(animated: false)
+            zoomView.dropSharperImage()
         }
+    }
+}
+
+/// 全螢幕影片頁：沿用 SwiftUI 的 FullScreenVideoPage（AVKit VideoPlayer）
+final class VideoPageController: UIViewController, MediaPageContent {
+    let url: URL
+    weak var pager: MediaPagerController?
+
+    private var isActive = false
+    private lazy var hosting = UIHostingController(rootView: makeRoot())
+    private var dismissPan: VerticalDismissPan?
+
+    init(url: URL) {
+        self.url = url
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 這個頁面在安全區域內，所以上方只要留按鈕列的高度
+    private func makeRoot() -> FullScreenVideoPage {
+        FullScreenVideoPage(url: url, isActive: isActive, topChrome: 52)
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        addChild(hosting)
+        hosting.view.backgroundColor = .clear
+        hosting.view.frame = view.bounds
+        hosting.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(hosting.view)
+        hosting.didMove(toParent: self)
+
+        let pan = VerticalDismissPan(attachTo: view)
+        pan.onBegan = { [weak self] in self?.pager?.dismissPanBegan() }
+        pan.onChanged = { [weak self] y in self?.pager?.dismissPanChanged(y) }
+        pan.onEnded = { [weak self] y, predicted, x in
+            self?.pager?.dismissPanEnded(translationY: y, predictedEndY: predicted, translationX: x)
+        }
+        dismissPan = pan
+    }
+
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        hosting.rootView = makeRoot()
     }
 }
 
 // MARK: - 捏合縮放（UIScrollView：原生捏合、雙擊放大、放大後拖曳平移）
 //
-// 縮放比例 = 1 時，內容不比畫面大，UIScrollView 不會吃掉水平滑動，外層 TabView 照常左右換頁；
-// 放大後水平拖曳變成平移照片。下滑關閉只在比例 = 1 且「往下為主」時才啟動。
-
-struct ZoomableImageView: UIViewRepresentable {
-    let url: URL
-    let image: UIImage
-    let isActive: Bool
-    let onZoomChanged: (Bool) -> Void
-    let onDismissDragChanged: (CGFloat) -> Void
-    let onDismissDragEnded: (CGFloat, CGFloat, CGFloat) -> Void
-
-    func makeUIView(context: Context) -> ZoomingImageScrollView {
-        let view = ZoomingImageScrollView()
-        view.sourceURL = url
-        view.image = image
-        return view
-    }
-
-    func updateUIView(_ view: ZoomingImageScrollView, context: Context) {
-        view.sourceURL = url
-        view.image = image
-        view.onZoomChanged = onZoomChanged
-        view.onDismissDragChanged = onDismissDragChanged
-        view.onDismissDragEnded = onDismissDragEnded
-        // 滑到別頁時，把旁邊那頁的縮放還原，並釋放放大用的高解析圖
-        if !isActive {
-            view.resetZoom(animated: false)
-            view.dropSharperImage()
-        }
-    }
-}
+// 縮放比例 = 1 時，內容不比畫面大，UIScrollView 不會吃掉水平滑動，外層 UIPageViewController 照常左右換頁；
+// 放大後水平拖曳變成平移照片。下滑關閉由頁面上的 VerticalDismissPan 處理（只在比例 = 1 且往下為主時）。
 
 final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
     static let maxZoom: CGFloat = 5
@@ -2256,14 +2529,9 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
 
     let imageView = UIImageView()
     var onZoomChanged: ((Bool) -> Void)?
-    var onDismissDragChanged: ((CGFloat) -> Void)?
-    var onDismissDragEnded: ((CGFloat, CGFloat, CGFloat) -> Void)?
 
     private var lastLayoutSize: CGSize = .zero
     private var wasZoomed = false
-    private var dismissPan: UIPanGestureRecognizer!
-    /// 下滑關閉手勢用獨立的 delegate，避免覆寫 UIScrollView 內部對自己捏合／拖曳手勢的處理
-    private lazy var dismissPanDelegate = DismissPanDelegate(owner: self)
 
     /// 放大時用來載入更清楚版本的原檔路徑
     var sourceURL: URL? {
@@ -2274,7 +2542,7 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         }
     }
 
-    /// 一般顯示用的圖（最長邊 3072）
+    /// 一般顯示用的圖（最長邊約等於螢幕像素）
     var image: UIImage? {
         didSet {
             guard image !== oldValue else { return }
@@ -2312,11 +2580,6 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         addGestureRecognizer(doubleTap)
-
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDismissPan(_:)))
-        pan.delegate = dismissPanDelegate
-        addGestureRecognizer(pan)
-        dismissPan = pan
     }
 
     required init?(coder: NSCoder) {
@@ -2369,31 +2632,37 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
         return max(size.width * (image?.scale ?? 1), size.height * (image?.scale ?? 1))
     }
 
-    /// 放大停下來後，依放大倍率決定要不要載入更清楚的版本（背景解碼，只給目前這一頁）
+    /// 放大停下來後，依放大倍率決定要不要載入更清楚的版本。
+    /// 讀原圖尺寸與解碼都在背景執行（之前讀檔頭是在主執行緒）。
     private func requestSharperImageIfNeeded() {
-        guard let url = sourceURL, !isLoadingSharper, image != nil else { return }
-        if originalPixel == nil {
-            let size = VaultStore.pixelSize(for: url)
-            originalPixel = size.map { max($0.width, $0.height) } ?? 0
-        }
+        guard let url = sourceURL, !isLoadingSharper, image != nil, isZoomed else { return }
         let fitted = imageView.bounds.size // 未縮放的框（bounds 不受 zoom transform 影響）
-        guard let target = ZoomResolution.targetPixel(
-            fittedLongestPoints: max(fitted.width, fitted.height),
-            displayScale: traitCollection.displayScale,
-            zoomScale: zoomScale,
-            loadedPixel: loadedPixel,
-            originalPixel: originalPixel ?? 0
-        ) else { return }
+        let fittedLongest = max(fitted.width, fitted.height)
+        let displayScale = traitCollection.displayScale
+        let zoom = zoomScale
+        let loaded = loadedPixel
+        let knownOriginal = originalPixel
 
         isLoadingSharper = true
         let generation = loadGeneration
         Task { @MainActor [weak self] in
-            let sharper = await Task.detached(priority: .userInitiated) {
-                autoreleasepool { VaultStore.fullImage(for: url, maxPixel: target) }
+            let result: (original: CGFloat, image: UIImage?) = await Task.detached(priority: .userInitiated) { () -> (original: CGFloat, image: UIImage?) in
+                let original = knownOriginal ?? (VaultStore.pixelSize(for: url).map { max($0.width, $0.height) } ?? 0)
+                guard let target = ZoomResolution.targetPixel(
+                    fittedLongestPoints: fittedLongest,
+                    displayScale: displayScale,
+                    zoomScale: zoom,
+                    loadedPixel: loaded,
+                    originalPixel: original
+                ) else { return (original, nil) }
+                let sharper = autoreleasepool { VaultStore.fullImage(for: url, maxPixel: target) }
+                return (original, sharper)
             }.value
             guard let self = self, generation == self.loadGeneration else { return }
             self.isLoadingSharper = false
-            guard let sharper = sharper, self.isZoomed, self.sourceURL == url else { return }
+            guard self.sourceURL == url else { return }
+            self.originalPixel = result.original
+            guard let sharper = result.image, self.isZoomed else { return }
             self.sharperPixel = max(sharper.size.width, sharper.size.height)
             self.imageView.image = sharper
         }
@@ -2430,46 +2699,6 @@ final class ZoomingImageScrollView: UIScrollView, UIScrollViewDelegate {
             let height = bounds.height / Self.doubleTapZoom
             zoom(to: CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height), animated: true)
         }
-    }
-
-    @objc private func handleDismissPan(_ recognizer: UIPanGestureRecognizer) {
-        let translation = recognizer.translation(in: nil)
-        switch recognizer.state {
-        case .changed:
-            onDismissDragChanged?(translation.y)
-        case .ended, .cancelled, .failed:
-            let velocity = recognizer.velocity(in: nil)
-            // 約略換算 SwiftUI predictedEndTranslation（以目前速度再滑 0.25 秒）
-            let predictedY = translation.y + velocity.y * 0.25
-            onDismissDragEnded?(translation.y, predictedY, translation.x)
-        default:
-            break
-        }
-    }
-
-    /// 只有 1 倍、而且「往下為主」才開始下滑關閉
-    fileprivate func shouldBeginDismissPan(_ pan: UIPanGestureRecognizer) -> Bool {
-        guard !isZoomed else { return false }
-        let velocity = pan.velocity(in: self)
-        return velocity.y > 0 && velocity.y > abs(velocity.x)
-    }
-}
-
-private final class DismissPanDelegate: NSObject, UIGestureRecognizerDelegate {
-    weak var owner: ZoomingImageScrollView?
-
-    init(owner: ZoomingImageScrollView) {
-        self.owner = owner
-    }
-
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let owner = owner else { return false }
-        return owner.shouldBeginDismissPan(pan)
-    }
-
-    /// 與外層左右換頁同時辨識；往下為主時外層不會換頁，水平為主時這個手勢根本不會開始
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        true
     }
 }
 
