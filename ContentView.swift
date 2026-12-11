@@ -1170,10 +1170,12 @@ struct VaultFolderView: View {
 
     /// 空狀態與搜尋無結果：置中顯示，內容比畫面高時（iPhone SE、大字體）可以捲動
     private func centeredScrollableState<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        GeometryReader { geo in
+        // 先在 GeometryReader 外面建好內容：content 不是 @escaping，不能在 GeometryReader 的 closure 裡呼叫
+        let built = content()
+        return GeometryReader { geo in
             ScrollView {
                 VStack(spacing: 12) {
-                    content()
+                    built
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 24)
