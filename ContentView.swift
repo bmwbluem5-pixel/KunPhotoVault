@@ -936,6 +936,8 @@ struct VaultFolderView: View {
     @State private var deleteTarget: URL?
     @State private var showMoveSheet = false
     @State private var moveItems: [URL] = []
+    /// 目前拖拉經過的資料夾（醒目提示用）
+    @State private var dropTargetFolder: URL?
     @State private var showBatchDelete = false
     @State private var photoToDelete: URL?
     @State private var message: String?
@@ -1204,7 +1206,7 @@ struct VaultFolderView: View {
             Text(isRoot ? "尚未儲存任何照片或影片" : "這個資料夾是空的")
                 .font(.headline)
                 .multilineTextAlignment(.center)
-            Text("點擊右上角「＋」從相簿複製照片或影片到保險庫（保留原始檔，可一次選取任意數量）。要用「選取」一次移動或刪除多個項目，資料夾請從「⋯」選單新增。相簿原檔刪除也不受影響。")
+            Text("點擊右上角「＋」從相簿複製照片或影片到保險庫（保留原始檔，可一次選取任意數量）。要用「選取」一次移動或刪除多個項目，資料夾請從「⋯」選單新增。也可以長按照片拖到資料夾上放開，直接移進資料夾。相簿原檔刪除也不受影響。")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -1220,15 +1222,22 @@ struct VaultFolderView: View {
             } label: {
                 FolderTile(name: folder.lastPathComponent, columns: resolvedColumns)
                     .overlay(alignment: .topTrailing) { SelectionBadge(isSelected: selection.contains(folder), columns: resolvedColumns) }
+                    .modifier(DropTargetHighlight(isTargeted: dropTargetFolder == folder, columns: resolvedColumns))
             }
             .buttonStyle(.plain)
+            .onDrag { VaultDrag.itemProvider(for: dragItems(for: folder)) }
+            .onDrop(of: [VaultDrag.typeIdentifier], isTargeted: dropTargetBinding(for: folder)) { providers in
+                handleDrop(providers, onto: folder)
+            }
         } else {
             NavigationLink {
                 VaultFolderView(folderURL: folder, isRoot: false, searchText: $searchText)
             } label: {
                 FolderTile(name: folder.lastPathComponent, columns: resolvedColumns)
+                    .modifier(DropTargetHighlight(isTargeted: dropTargetFolder == folder, columns: resolvedColumns))
             }
             .buttonStyle(.plain)
+            .onDrag { VaultDrag.itemProvider(for: dragItems(for: folder)) }
             .contextMenu {
                 Button {
                     renameText = folder.lastPathComponent
@@ -1247,6 +1256,47 @@ struct VaultFolderView: View {
                 } label: {
                     Label("刪除", systemImage: "trash")
                 }
+            }
+            .onDrop(of: [VaultDrag.typeIdentifier], isTargeted: dropTargetBinding(for: folder)) { providers in
+                handleDrop(providers, onto: folder)
+            }
+        }
+    }
+
+    // MARK: 拖拉到資料夾
+
+    /// 選取模式下拖的是已選項目 → 一起拖全部已選項目（依畫面順序）；否則只拖這一個
+    private func dragItems(for url: URL) -> [URL] {
+        if isSelecting && selection.contains(url) {
+            return allItems.filter { selection.contains($0) }
+        }
+        return [url]
+    }
+
+    private func dropTargetBinding(for folder: URL) -> Binding<Bool> {
+        Binding(
+            get: { dropTargetFolder == folder },
+            set: { targeted in
+                if targeted {
+                    dropTargetFolder = folder
+                } else if dropTargetFolder == folder {
+                    dropTargetFolder = nil
+                }
+            }
+        )
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider], onto folder: URL) -> Bool {
+        VaultDrag.loadItems(from: providers) { items in
+            dropTargetFolder = nil
+            let movable = VaultDrag.movableItems(items, into: folder)
+            // 放回原資料夾或放到自己身上：什麼都不做
+            guard !movable.isEmpty else { return }
+            let failed = performMove(movable, to: folder)
+            if failed < movable.count {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } else {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
             }
         }
     }
@@ -1268,6 +1318,8 @@ struct VaultFolderView: View {
                 }
         }
         .buttonStyle(.plain)
+        // 長按拖到資料夾上放開＝移進資料夾；選取模式下拖已選的項目會一起帶走全部已選項目
+        .onDrag { VaultDrag.itemProvider(for: dragItems(for: photo)) }
         .contextMenu {
             if !isSelecting {
                 Button {
@@ -1610,18 +1662,23 @@ struct VaultFolderView: View {
         reload()
     }
 
-    private func performMove(_ items: [URL], to destination: URL) {
+    /// 回傳移動失敗的項目數
+    @discardableResult
+    private func performMove(_ items: [URL], to destination: URL) -> Int {
         var firstError: String?
+        var failed = 0
         for item in items {
             do {
                 try VaultStore.move(item, into: destination)
             } catch {
+                failed += 1
                 if firstError == nil { firstError = error.localizedDescription }
             }
         }
         if let firstError = firstError { message = firstError }
         exitSelection()
         reload()
+        return failed
     }
 
     @MainActor
@@ -1784,6 +1841,85 @@ struct SelectionBadge: View {
             .foregroundColor(isSelected ? .accentColor : .white)
             .background(Circle().fill(Color.black.opacity(isSelected ? 0 : 0.25)))
             .padding(columns >= 7 ? 3 : 6)
+    }
+}
+
+// MARK: - 拖拉到資料夾
+
+/// 在格狀畫面裡長按照片／影片／資料夾拖到資料夾上放開，就移進該資料夾。
+/// 拖拉內容只是一個隨機代號，而且只對本 App 可見（.ownProcess），
+/// 不會把檔名或路徑交給其他 App；真正要移動的項目記在這裡。
+enum VaultDrag {
+    static let typeIdentifier = "com.kunhua.KunPhotoVault.drag-items"
+
+    private static let lock = NSLock()
+    private static var pendingToken: String?
+    private static var pendingItems: [URL] = []
+
+    /// 拖拉開始時呼叫：記下要移動的項目，回傳給系統的 NSItemProvider
+    static func itemProvider(for items: [URL]) -> NSItemProvider {
+        let token = UUID().uuidString
+        lock.lock()
+        pendingToken = token
+        pendingItems = items
+        lock.unlock()
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: typeIdentifier, visibility: .ownProcess) { completion in
+            completion(Data(token.utf8), nil)
+            return nil
+        }
+        provider.suggestedName = items.count > 1 ? "\(items.count) 個項目" : items.first?.lastPathComponent
+        return provider
+    }
+
+    /// 放開時：用代號取回項目（代號不符就忽略，例如舊的或外部的拖拉）
+    static func items(forToken token: String) -> [URL]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard token == pendingToken else { return nil }
+        return pendingItems
+    }
+
+    /// 真正需要移動的項目：已經在目的地的（同一資料夾）略過；
+    /// 資料夾不可放進自己或自己的子資料夾。
+    static func movableItems(_ items: [URL], into destination: URL) -> [URL] {
+        items.filter { item in
+            !VaultStore.isSameOrDescendant(destination, of: item)
+                && !VaultStore.isSamePath(item.deletingLastPathComponent(), destination)
+        }
+    }
+
+    /// 從放開的 providers 讀出代號，在主執行緒回傳要移動的項目
+    static func loadItems(from providers: [NSItemProvider], completion: @escaping ([URL]) -> Void) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(typeIdentifier) }) else {
+            return false
+        }
+        _ = provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
+            let token = data.flatMap { String(data: $0, encoding: .utf8) }
+            DispatchQueue.main.async {
+                guard let token = token, let dragged = Self.items(forToken: token), !dragged.isEmpty else { return }
+                completion(dragged)
+            }
+        }
+        return true
+    }
+}
+
+/// 拖拉經過資料夾時的醒目提示
+struct DropTargetHighlight: ViewModifier {
+    let isTargeted: Bool
+    var columns: Int = GridDensity.defaultColumns
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if isTargeted {
+                    RoundedRectangle(cornerRadius: columns >= 7 ? 4 : 8)
+                        .stroke(Color.accentColor, lineWidth: columns >= 7 ? 2 : 3)
+                }
+            }
+            .scaleEffect(isTargeted ? 1.06 : 1)
+            .animation(.easeOut(duration: 0.15), value: isTargeted)
     }
 }
 
